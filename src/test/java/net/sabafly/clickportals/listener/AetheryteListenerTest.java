@@ -50,6 +50,7 @@ import net.sabafly.clickportals.cost.CostItemQuote;
 import net.sabafly.clickportals.cost.CostType;
 import net.sabafly.clickportals.dialog.AetheryteDialogFactory;
 import net.sabafly.clickportals.message.Messages;
+import net.sabafly.clickportals.model.AetheryteModelService;
 import net.sabafly.clickportals.permission.Permissions;
 import net.sabafly.clickportals.service.AetheryteService;
 import net.sabafly.clickportals.service.AetheryteService.WarpEvaluation;
@@ -68,12 +69,15 @@ import org.bukkit.block.BlockFace;
 import org.bukkit.block.BlockState;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.block.BlockPistonExtendEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.server.ServerLoadEvent;
+import org.bukkit.event.world.WorldUnloadEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.persistence.PersistentDataContainer;
@@ -1217,6 +1221,47 @@ class AetheryteListenerTest {
         } finally {
             serverField.set(null, null);
         }
+    }
+
+    @Test
+    void onWorldUnloadUsesMonitorIgnoringCancelledAndCleansUpAllServices() throws NoSuchMethodException {
+        final EventHandler handlerAnnotation = AetheryteListener.class
+                .getMethod("onWorldUnload", WorldUnloadEvent.class)
+                .getAnnotation(EventHandler.class);
+        assertThat(handlerAnnotation).isNotNull();
+        assertThat(handlerAnnotation.priority()).isEqualTo(EventPriority.MONITOR);
+        assertThat(handlerAnnotation.ignoreCancelled()).isTrue();
+
+        final AetheryteModelService modelService = mock(AetheryteModelService.class);
+        final HologramService hologramService = mock(HologramService.class);
+        final AetheryteService unloadService = new AetheryteService(
+                plugin,
+                registry,
+                VariationRegistry.defaults(),
+                hologramService,
+                modelService,
+                Messages.defaults(),
+                () -> -1,
+                () -> 0,
+                () -> 0.0,
+                p -> 0L,
+                (p, ticks) -> {},
+                (player, source, dest) -> WarpEvaluation.permitted(Component.text("Free"))
+        );
+        final AetheryteListener unloadListener = new AetheryteListener(
+                plugin,
+                registry,
+                unloadService,
+                new AetheryteDialogFactory(unloadService),
+                hologramService,
+                Messages.defaults()
+        );
+
+        unloadListener.onWorldUnload(new WorldUnloadEvent(world));
+
+        verify(modelService).unregisterAetheryte(registeredAetheryte.id());
+        verify(hologramService).unloadWorld(WORLD_ID);
+        assertThat(registry.getByWorld(WORLD_ID)).isEmpty();
     }
 
     private static void stubFlatSafeTerrain(final World mockWorld) {

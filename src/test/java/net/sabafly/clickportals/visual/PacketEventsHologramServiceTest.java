@@ -37,6 +37,7 @@ import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerDe
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSpawnEntity;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -46,6 +47,11 @@ import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
@@ -155,10 +161,13 @@ class PacketEventsHologramServiceTest {
     }
 
     private static final class TestHarness {
-        final List<SentPacket> sentPackets = new ArrayList<>();
-        final List<Player> onlinePlayers = new ArrayList<>();
+        record DelayedTask(Player player, Runnable task, long delayTicks) {}
+
+        final List<SentPacket> sentPackets = Collections.synchronizedList(new ArrayList<>());
+        final List<Player> onlinePlayers = Collections.synchronizedList(new ArrayList<>());
         final AtomicLong clock = new AtomicLong(1_000L);
         final Queue<Runnable> queuedTasks = new ArrayDeque<>();
+        final Queue<DelayedTask> delayedTasks = new ArrayDeque<>();
         final PacketEventsHologramService service;
 
         TestHarness(
@@ -181,6 +190,7 @@ class PacketEventsHologramServiceTest {
                     deferPlayerTasks
                             ? (player, task) -> queuedTasks.add(task)
                             : (player, task) -> task.run(),
+                    (player, task, delayTicks) -> delayedTasks.add(new DelayedTask(player, task, delayTicks)),
                     clock::get,
                     () -> true,
                     false
@@ -192,6 +202,15 @@ class PacketEventsHologramServiceTest {
                 final Runnable next = queuedTasks.poll();
                 if (next != null) {
                     next.run();
+                }
+            }
+        }
+
+        void runDelayedTasks() {
+            while (!delayedTasks.isEmpty()) {
+                final DelayedTask next = delayedTasks.poll();
+                if (next != null) {
+                    next.task().run();
                 }
             }
         }
@@ -596,11 +615,11 @@ class PacketEventsHologramServiceTest {
                 player.getUniqueId(), player, cappedInteractionId, Optional.of(UUID.randomUUID()), false);
         assertThat(counter.get()).isEqualTo(expectedAfterCap);
         assertThat(spawnsFor(harness.sentPackets, player)).isEmpty();
+        assertThat(harness.delayedTasks).hasSize(1);
 
-        // Advance clock past RECOVERY_WINDOW_MS and verify recovery works again
+        // Advance clock past RECOVERY_WINDOW_MS and execute scheduled delayed retry
         harness.clock.addAndGet(PacketEventsHologramService.RECOVERY_WINDOW_MS + 1L);
-        harness.service.handleOutgoingSpawnEntity(
-                player.getUniqueId(), player, cappedInteractionId - 1, Optional.of(UUID.randomUUID()), false);
+        harness.runDelayedTasks();
         assertThat(counter.get()).isEqualTo(expectedAfterCap + 3);
         assertThat(spawnsFor(harness.sentPackets, player)).hasSize(3);
     }
@@ -679,5 +698,354 @@ class PacketEventsHologramServiceTest {
         for (final PacketListenerCommon listener : registeredCaptor.getAllValues()) {
             org.mockito.Mockito.verify(mockEventManager).unregisterListener(listener);
         }
+    }
+
+    @Test
+    void sameWorldRedisplaySkipsCollidedEntityIdsWithoutAffectingSiblingsOrOtherPlayers() {
+        final World world = mockWorld(UUID.randomUUID(), "world");
+        final Player player1 = mockPlayer(UUID.randomUUID(), world);
+        final Player player2 = mockPlayer(UUID.randomUUID(), world);
+        final AtomicInteger counter = new AtomicInteger(100);
+        final TestHarness harness = new TestHarness(w -> counter.getAndIncrement(), id -> false, true);
+        harness.onlinePlayers.add(player1);
+        harness.onlinePlayers.add(player2);
+
+        final Aetheryte aetheryte = createAetheryte(UUID.randomUUID(), "Hub", world, 10);
+        harness.service.showAetheryte(aetheryte);
+
+        final List<UUID> clickedBy = new ArrayList<>();
+        harness.service.setInteractionHandler((p, id) -> clickedBy.add(p.getUniqueId()));
+
+        // External collision on interactionId=102 for player1; recovery task is still deferred
+        harness.service.handleOutgoingSpawnEntity(
+                player1.getUniqueId(), player1, 102, Optional.of(UUID.randomUUID()), false);
+
+        // Same-world refreshPlayer must NOT re-send or re-own collided ID 102, while keeping 100 and 101
+        harness.sentPackets.clear();
+        harness.service.refreshPlayer(player1, List.of(aetheryte));
+        assertThat(destroyedIdsFor(harness.sentPackets, player1)).containsExactlyInAnyOrder(100, 101);
+        assertThat(spawnsFor(harness.sentPackets, player1))
+                .extracting(WrapperPlayServerSpawnEntity::getEntityId)
+                .containsExactly(100, 101);
+        assertThat(harness.service.handleIncomingInteract(
+                player1.getUniqueId(), player1, 102, InteractAction.INTERACT_AT, InteractionHand.MAIN_HAND))
+                .isFalse();
+
+        // showAetheryteToPlayer and showAetheryte must also skip 102 for player1, while player2 keeps 100..102
+        harness.sentPackets.clear();
+        harness.service.showAetheryteToPlayer(player1, aetheryte);
+        assertThat(spawnsFor(harness.sentPackets, player1))
+                .extracting(WrapperPlayServerSpawnEntity::getEntityId)
+                .containsExactly(100, 101);
+
+        harness.sentPackets.clear();
+        harness.service.showAetheryte(aetheryte);
+        assertThat(spawnsFor(harness.sentPackets, player1))
+                .extracting(WrapperPlayServerSpawnEntity::getEntityId)
+                .containsExactly(100, 101);
+        assertThat(spawnsFor(harness.sentPackets, player2))
+                .extracting(WrapperPlayServerSpawnEntity::getEntityId)
+                .containsExactly(100, 101, 102);
+        assertThat(harness.service.handleIncomingInteract(
+                player2.getUniqueId(), player2, 102, InteractAction.INTERACT_AT, InteractionHand.MAIN_HAND))
+                .isTrue();
+        assertThat(clickedBy).containsExactly(player2.getUniqueId());
+
+        // Drain deferred recovery -> allocates 103..105 for player1
+        harness.runQueuedTasks();
+        assertThat(counter.get()).isEqualTo(106);
+
+        // Now verify rate-limited collision + chunk unload/reload also never re-sends the collided ID
+        final TestHarness immediateHarness = new TestHarness(
+                w -> counter.getAndIncrement(), id -> false, false);
+        immediateHarness.onlinePlayers.add(player1);
+        final Aetheryte aetheryte2 = createAetheryte(UUID.randomUUID(), "Hub2", world, 30);
+        immediateHarness.service.showAetheryte(aetheryte2); // 106, 107, 108
+
+        for (int i = 0; i < PacketEventsHologramService.MAX_RECOVERIES_PER_WINDOW; i++) {
+            final int interactionId = 108 + (i * 3);
+            immediateHarness.service.handleOutgoingSpawnEntity(
+                    player1.getUniqueId(), player1, interactionId, Optional.of(UUID.randomUUID()), false);
+        }
+        // 6th collision (123) is rate-limited; delayed retry is queued
+        final int rateLimitedInteractionId = 108 + (PacketEventsHologramService.MAX_RECOVERIES_PER_WINDOW * 3);
+        immediateHarness.service.handleOutgoingSpawnEntity(
+                player1.getUniqueId(), player1, rateLimitedInteractionId, Optional.of(UUID.randomUUID()), false);
+        assertThat(immediateHarness.delayedTasks).hasSize(1);
+
+        // Same-world re-display while rate-limited must skip 123 and not queue duplicate retries
+        immediateHarness.sentPackets.clear();
+        immediateHarness.service.refreshPlayer(player1, List.of(aetheryte2));
+        assertThat(spawnsFor(immediateHarness.sentPackets, player1))
+                .extracting(WrapperPlayServerSpawnEntity::getEntityId)
+                .containsExactly(rateLimitedInteractionId - 2, rateLimitedInteractionId - 1);
+        assertThat(immediateHarness.delayedTasks).hasSize(1);
+
+        // Chunk unload -> advance past rate limit -> chunk reload recovers cleanly without touching 123
+        immediateHarness.service.hideAetheryteFromPlayer(player1, aetheryte2);
+        immediateHarness.clock.addAndGet(PacketEventsHologramService.RECOVERY_WINDOW_MS + 1L);
+        immediateHarness.sentPackets.clear();
+        immediateHarness.service.showAetheryteToPlayer(player1, aetheryte2);
+        final List<Integer> spawnedIdsAfterChunkReload = spawnsFor(immediateHarness.sentPackets, player1).stream()
+                .map(WrapperPlayServerSpawnEntity::getEntityId)
+                .toList();
+        assertThat(spawnedIdsAfterChunkReload).doesNotContain(rateLimitedInteractionId);
+        assertThat(spawnedIdsAfterChunkReload).contains(
+                rateLimitedInteractionId + 1,
+                rateLimitedInteractionId + 2,
+                rateLimitedInteractionId + 3
+        );
+    }
+
+    @Test
+    void rateLimitedCollisionSchedulesCoalescedDelayedRetryAndValidatesState() {
+        final World world = mockWorld(UUID.randomUUID(), "world");
+        final World otherWorld = mockWorld(UUID.randomUUID(), "world_nether");
+        final Player player = mockPlayer(UUID.randomUUID(), world);
+        final AtomicInteger counter = new AtomicInteger(300);
+        final TestHarness harness = new TestHarness(w -> counter.getAndIncrement(), id -> false, false);
+        harness.onlinePlayers.add(player);
+
+        final Aetheryte aetheryte = createAetheryte(UUID.randomUUID(), "Hub", world, 10);
+        harness.service.showAetheryte(aetheryte);
+
+        for (int i = 0; i < PacketEventsHologramService.MAX_RECOVERIES_PER_WINDOW; i++) {
+            harness.service.handleOutgoingSpawnEntity(
+                    player.getUniqueId(), player, 302 + (i * 3), Optional.of(UUID.randomUUID()), false);
+        }
+        final int cappedBase = 300 + (PacketEventsHologramService.MAX_RECOVERIES_PER_WINDOW * 3); // 315, 316, 317
+
+        // 6th and 7th collisions in the same window coalesce into a single delayed retry
+        harness.service.handleOutgoingSpawnEntity(
+                player.getUniqueId(), player, cappedBase + 2, Optional.of(UUID.randomUUID()), false);
+        harness.service.handleOutgoingSpawnEntity(
+                player.getUniqueId(), player, cappedBase + 1, Optional.of(UUID.randomUUID()), false);
+        assertThat(harness.delayedTasks).hasSize(1);
+        final TestHarness.DelayedTask retry = harness.delayedTasks.peek();
+        assertThat(retry).isNotNull();
+        assertThat(retry.delayTicks()).isGreaterThanOrEqualTo(PacketEventsHologramService.RECOVERY_WINDOW_MS / 50L);
+
+        // Advance past window and run retry -> destroys remaining sibling (315) and respawns 318..320
+        harness.sentPackets.clear();
+        harness.clock.addAndGet(PacketEventsHologramService.RECOVERY_WINDOW_MS + 1L);
+        harness.runDelayedTasks();
+        assertThat(destroyedIdsFor(harness.sentPackets, player)).containsExactly(cappedBase);
+        assertThat(spawnsFor(harness.sentPackets, player))
+                .extracting(WrapperPlayServerSpawnEntity::getEntityId)
+                .containsExactly(cappedBase + 3, cappedBase + 4, cappedBase + 5);
+
+        final List<UUID> clicked = new ArrayList<>();
+        harness.service.setInteractionHandler((p, id) -> clicked.add(id));
+        assertThat(harness.service.handleIncomingInteract(
+                player.getUniqueId(), player, cappedBase + 5, InteractAction.INTERACT_AT, InteractionHand.MAIN_HAND))
+                .isTrue();
+        assertThat(clicked).containsExactly(aetheryte.id());
+
+        // Verify delayed retry aborts safely if player went offline, changed worlds, or Aetheryte was hidden
+        for (final String abortMode : List.of("offline", "world_change", "hidden")) {
+            final AtomicInteger subCounter = new AtomicInteger(700);
+            final Player subPlayer = mockPlayer(UUID.randomUUID(), world);
+            final TestHarness subHarness = new TestHarness(w -> subCounter.getAndIncrement(), id -> false, false);
+            subHarness.onlinePlayers.add(subPlayer);
+            final Aetheryte subAetheryte = createAetheryte(UUID.randomUUID(), "SubHub", world, 20);
+            subHarness.service.showAetheryte(subAetheryte);
+
+            for (int i = 0; i < PacketEventsHologramService.MAX_RECOVERIES_PER_WINDOW; i++) {
+                subHarness.service.handleOutgoingSpawnEntity(
+                        subPlayer.getUniqueId(), subPlayer, 702 + (i * 3), Optional.of(UUID.randomUUID()), false);
+            }
+            final int subCapped = subCounter.get() - 1;
+            subHarness.service.handleOutgoingSpawnEntity(
+                    subPlayer.getUniqueId(), subPlayer, subCapped, Optional.of(UUID.randomUUID()), false);
+            assertThat(subHarness.delayedTasks).hasSize(1);
+
+            switch (abortMode) {
+                case "offline" -> when(subPlayer.isOnline()).thenReturn(false);
+                case "world_change" -> when(subPlayer.getWorld()).thenReturn(otherWorld);
+                case "hidden" -> subHarness.service.hideAetheryteFromPlayer(subPlayer, subAetheryte);
+                default -> throw new AssertionError(abortMode);
+            }
+
+            final int countBeforeRetry = subCounter.get();
+            subHarness.sentPackets.clear();
+            subHarness.clock.addAndGet(PacketEventsHologramService.RECOVERY_WINDOW_MS + 1L);
+            subHarness.runDelayedTasks();
+            assertThat(subCounter.get()).isEqualTo(countBeforeRetry);
+            assertThat(spawnsFor(subHarness.sentPackets, subPlayer)).isEmpty();
+        }
+    }
+
+    @Test
+    void concurrentHideAetheryteAndRecoveryNeverResurrectsDeletedAetheryte() throws Exception {
+        // Interleaving A: hideAetheryte completes before queued recovery runs
+        final World worldA = mockWorld(UUID.randomUUID(), "world");
+        final Player playerA = mockPlayer(UUID.randomUUID(), worldA);
+        final AtomicInteger counterA = new AtomicInteger(600);
+        final TestHarness harnessA = new TestHarness(w -> counterA.getAndIncrement(), id -> false, true);
+        harnessA.onlinePlayers.add(playerA);
+        final Aetheryte aetheryteA = createAetheryte(UUID.randomUUID(), "DeletedHub", worldA, 10);
+        harnessA.service.showAetheryte(aetheryteA);
+        harnessA.service.handleOutgoingSpawnEntity(
+                playerA.getUniqueId(), playerA, 602, Optional.of(UUID.randomUUID()), false);
+        harnessA.sentPackets.clear();
+        harnessA.service.hideAetheryte(aetheryteA.id());
+        harnessA.runQueuedTasks();
+        assertThat(spawnsFor(harnessA.sentPackets, playerA)).isEmpty();
+        assertThat(harnessA.service.resolveInteractionTarget(worldA.getUID(), 602)).isEmpty();
+        assertThat(harnessA.service.handleIncomingInteract(
+                playerA.getUniqueId(), playerA, 602, InteractAction.INTERACT_AT, InteractionHand.MAIN_HAND))
+                .isFalse();
+
+        // Interleaving B: recovery commits new set while hideAetheryte contends for the same Aetheryte lock
+        final World worldB = mockWorld(UUID.randomUUID(), "world");
+        final Player playerB = mockPlayer(UUID.randomUUID(), worldB);
+        final List<Player> playersB = List.of(playerB);
+        final List<SentPacket> packetsB = Collections.synchronizedList(new ArrayList<>());
+        final AtomicInteger counterB = new AtomicInteger(600);
+        final CountDownLatch insideRecoveryAllocation = new CountDownLatch(1);
+        final CountDownLatch hideStarted = new CountDownLatch(1);
+        final PacketEventsHologramService serviceB = new PacketEventsHologramService(
+                48.0,
+                VariationRegistry.defaults(),
+                Messages.defaults(),
+                id -> false,
+                LoggerFactory.getLogger(PacketEventsHologramServiceTest.class),
+                w -> {
+                    final int next = counterB.getAndIncrement();
+                    if (next == 603) {
+                        insideRecoveryAllocation.countDown();
+                        try {
+                            hideStarted.await(5, TimeUnit.SECONDS);
+                            Thread.sleep(30L);
+                        } catch (final InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                    return next;
+                },
+                (p, wrapper) -> {
+                    packetsB.add(new SentPacket(p, wrapper));
+                    return true;
+                },
+                () -> playersB,
+                (p, task) -> task.run(),
+                (p, task, delay) -> {},
+                () -> 1_000L,
+                () -> true,
+                false
+        );
+
+        final Aetheryte aetheryteB = createAetheryte(UUID.randomUUID(), "RaceHub", worldB, 20);
+        serviceB.showAetheryte(aetheryteB);
+        packetsB.clear();
+
+        final ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            final Future<?> recoveryFuture = executor.submit(() -> serviceB.handleOutgoingSpawnEntity(
+                    playerB.getUniqueId(), playerB, 602, Optional.of(UUID.randomUUID()), false));
+            assertThat(insideRecoveryAllocation.await(5, TimeUnit.SECONDS)).isTrue();
+            final Future<?> hideFuture = executor.submit(() -> {
+                hideStarted.countDown();
+                serviceB.hideAetheryte(aetheryteB.id());
+            });
+            recoveryFuture.get(5, TimeUnit.SECONDS);
+            hideFuture.get(5, TimeUnit.SECONDS);
+        } finally {
+            executor.shutdownNow();
+        }
+
+        // After hideAetheryte completes, all newly allocated IDs (603..605) must be destroyed and unmapped
+        assertThat(serviceB.resolveInteractionTarget(worldB.getUID(), 603)).isEmpty();
+        assertThat(serviceB.resolveInteractionTarget(worldB.getUID(), 604)).isEmpty();
+        assertThat(serviceB.resolveInteractionTarget(worldB.getUID(), 605)).isEmpty();
+        assertThat(serviceB.handleIncomingInteract(
+                playerB.getUniqueId(), playerB, 605, InteractAction.INTERACT_AT, InteractionHand.MAIN_HAND))
+                .isFalse();
+        assertThat(destroyedIdsFor(packetsB, playerB)).contains(603, 604, 605);
+    }
+
+    @Test
+    void concurrentDestroyAllAndRecoveryNeverResurrectsEntities() throws Exception {
+        // Interleaving A: destroyAll runs before queued recovery executes
+        final World worldA = mockWorld(UUID.randomUUID(), "world");
+        final Player playerA = mockPlayer(UUID.randomUUID(), worldA);
+        final AtomicInteger counterA = new AtomicInteger(800);
+        final TestHarness harnessA = new TestHarness(w -> counterA.getAndIncrement(), id -> false, true);
+        harnessA.onlinePlayers.add(playerA);
+        final Aetheryte aetheryteA = createAetheryte(UUID.randomUUID(), "ShutdownHub", worldA, 10);
+        harnessA.service.showAetheryte(aetheryteA);
+        harnessA.service.handleOutgoingSpawnEntity(
+                playerA.getUniqueId(), playerA, 802, Optional.of(UUID.randomUUID()), false);
+        harnessA.sentPackets.clear();
+        harnessA.service.destroyAll();
+        harnessA.runQueuedTasks();
+        assertThat(spawnsFor(harnessA.sentPackets, playerA)).isEmpty();
+        assertThat(harnessA.service.resolveInteractionTarget(worldA.getUID(), 802)).isEmpty();
+
+        // Interleaving B: recovery holds readLock while destroyAll contends on writeLock
+        final World worldB = mockWorld(UUID.randomUUID(), "world");
+        final Player playerB = mockPlayer(UUID.randomUUID(), worldB);
+        final List<Player> playersB = List.of(playerB);
+        final List<SentPacket> packetsB = Collections.synchronizedList(new ArrayList<>());
+        final AtomicInteger counterB = new AtomicInteger(800);
+        final CountDownLatch insideRecoveryReadLock = new CountDownLatch(1);
+        final CountDownLatch destroyStarted = new CountDownLatch(1);
+        final PacketEventsHologramService serviceB = new PacketEventsHologramService(
+                48.0,
+                VariationRegistry.defaults(),
+                Messages.defaults(),
+                id -> false,
+                LoggerFactory.getLogger(PacketEventsHologramServiceTest.class),
+                w -> {
+                    final int next = counterB.getAndIncrement();
+                    if (next == 803) {
+                        insideRecoveryReadLock.countDown();
+                        try {
+                            destroyStarted.await(5, TimeUnit.SECONDS);
+                            Thread.sleep(30L);
+                        } catch (final InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                    return next;
+                },
+                (p, wrapper) -> {
+                    packetsB.add(new SentPacket(p, wrapper));
+                    return true;
+                },
+                () -> playersB,
+                (p, task) -> task.run(),
+                (p, task, delay) -> {},
+                () -> 1_000L,
+                () -> true,
+                false
+        );
+
+        final Aetheryte aetheryteB = createAetheryte(UUID.randomUUID(), "RaceDestroyHub", worldB, 20);
+        serviceB.showAetheryte(aetheryteB);
+        packetsB.clear();
+
+        final ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            final Future<?> recoveryFuture = executor.submit(() -> serviceB.handleOutgoingSpawnEntity(
+                    playerB.getUniqueId(), playerB, 802, Optional.of(UUID.randomUUID()), false));
+            assertThat(insideRecoveryReadLock.await(5, TimeUnit.SECONDS)).isTrue();
+            final Future<?> destroyFuture = executor.submit(() -> {
+                destroyStarted.countDown();
+                serviceB.destroyAll();
+            });
+            recoveryFuture.get(5, TimeUnit.SECONDS);
+            destroyFuture.get(5, TimeUnit.SECONDS);
+        } finally {
+            executor.shutdownNow();
+        }
+
+        assertThat(serviceB.resolveInteractionTarget(worldB.getUID(), 803)).isEmpty();
+        assertThat(serviceB.resolveInteractionTarget(worldB.getUID(), 804)).isEmpty();
+        assertThat(serviceB.resolveInteractionTarget(worldB.getUID(), 805)).isEmpty();
+        assertThat(serviceB.handleIncomingInteract(
+                playerB.getUniqueId(), playerB, 805, InteractAction.INTERACT_AT, InteractionHand.MAIN_HAND))
+                .isFalse();
+        assertThat(destroyedIdsFor(packetsB, playerB)).contains(803, 804, 805);
     }
 }
