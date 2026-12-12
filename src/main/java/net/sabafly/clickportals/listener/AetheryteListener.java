@@ -188,11 +188,12 @@ public final class AetheryteListener implements Listener {
     /**
      * Unloads Aetherytes and cleans up model trackers when a world is unloaded (#46).
      */
-    @EventHandler(priority = EventPriority.NORMAL)
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onWorldUnload(final WorldUnloadEvent event) {
         for (final Aetheryte aetheryte : registry.getByWorld(event.getWorld().getUID())) {
             service.modelService().unregisterAetheryte(aetheryte.id());
         }
+        hologramService.unloadWorld(event.getWorld().getUID());
         registry.unloadWorld(event.getWorld().getUID());
     }
 
