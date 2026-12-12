@@ -73,6 +73,19 @@ public interface HologramService {
     }
 
     /**
+     * Resolves a client-side virtual entity ID within a specific world to the corresponding {@link Aetheryte} UUID in O(1) time.
+     */
+    default Optional<UUID> resolveInteractionTarget(final UUID worldId, final int entityId) {
+        return resolveInteractionTarget(entityId);
+    }
+
+    /**
+     * Releases cached client-side entity IDs associated with an unloaded world so reloaded worlds allocate fresh IDs.
+     */
+    default void unloadWorld(final UUID worldId) {
+    }
+
+    /**
      * Registers a callback invoked when a player right-clicks a virtual Aetheryte interaction entity.
      */
     default void setInteractionHandler(final BiConsumer<Player, UUID> handler) {

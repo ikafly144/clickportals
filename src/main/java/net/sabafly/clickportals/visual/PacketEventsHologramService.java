@@ -23,17 +23,20 @@ import com.github.retrooper.packetevents.event.PacketListenerAbstract;
 import com.github.retrooper.packetevents.event.PacketListenerCommon;
 import com.github.retrooper.packetevents.event.PacketListenerPriority;
 import com.github.retrooper.packetevents.event.PacketReceiveEvent;
+import com.github.retrooper.packetevents.event.PacketSendEvent;
 import com.github.retrooper.packetevents.event.UserDisconnectEvent;
 import com.github.retrooper.packetevents.protocol.entity.data.EntityData;
 import com.github.retrooper.packetevents.protocol.entity.data.EntityDataTypes;
 import com.github.retrooper.packetevents.protocol.entity.type.EntityTypes;
 import com.github.retrooper.packetevents.protocol.packettype.PacketType;
 import com.github.retrooper.packetevents.protocol.player.InteractionHand;
+import com.github.retrooper.packetevents.protocol.player.User;
 import com.github.retrooper.packetevents.protocol.world.states.WrappedBlockState;
 import com.github.retrooper.packetevents.protocol.world.states.type.StateTypes;
 import com.github.retrooper.packetevents.resources.ResourceLocation;
 import com.github.retrooper.packetevents.util.Vector3d;
 import com.github.retrooper.packetevents.util.Vector3f;
+import com.github.retrooper.packetevents.wrapper.PacketWrapper;
 import com.github.retrooper.packetevents.wrapper.play.client.WrapperPlayClientInteractEntity;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerDestroyEntities;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerEntityMetadata;
@@ -42,14 +45,21 @@ import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSp
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import net.kyori.adventure.text.Component;
 import net.sabafly.clickportals.aetheryte.Aetheryte;
 import net.sabafly.clickportals.config.PluginConfig;
@@ -59,8 +69,12 @@ import net.sabafly.clickportals.variation.AetheryteVariation.HitboxSection;
 import net.sabafly.clickportals.variation.AetheryteVariation.ModelSection;
 import net.sabafly.clickportals.variation.VariationRegistry;
 import org.bukkit.Bukkit;
+import org.bukkit.World;
 import org.bukkit.entity.Player;
+import org.bukkit.plugin.Plugin;
 import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * PacketEvents-backed implementation of {@link HologramService} that spawns client-only
@@ -87,10 +101,33 @@ public final class PacketEventsHologramService implements HologramService {
     private static final ResourceLocation COOLDOWN_GROUP_RESOURCE =
             new ResourceLocation("clickportals", "aetheryte_place");
 
+    static final int MAX_ENTITY_ID_ATTEMPTS = 64;
+    static final int MAX_COLLIDED_IDS_PER_WORLD = 1024;
+    static final long RECOVERY_WINDOW_MS = 10_000L;
+    static final int MAX_RECOVERIES_PER_WINDOW = 5;
+    static final long COLLISION_LOG_COOLDOWN_MS = 60_000L;
+    private static final int FALLBACK_ID_MIN = 1_000_000_000;
+    private static final int FALLBACK_ID_BOUND = 1_900_000_000;
+    private static final int[] EMPTY_INT_ARRAY = new int[0];
+    private static final Logger DEFAULT_LOGGER = LoggerFactory.getLogger(PacketEventsHologramService.class);
+
+    @FunctionalInterface
+    interface EntityIdAllocator {
+        int nextEntityId(World world);
+    }
+
+    @FunctionalInterface
+    interface PacketSender {
+        boolean send(Player player, PacketWrapper<?> packet);
+    }
+
     /**
      * Bundle of client-side entity IDs and deterministic child UUIDs allocated for a single Aetheryte (#20).
      */
     record ClientEntitySet(
+            UUID aetheryteId,
+            UUID worldId,
+            int generation,
             int bodyDisplayId,
             int textDisplayId,
             int interactionId,
@@ -104,19 +141,94 @@ public final class PacketEventsHologramService implements HologramService {
         int[] toArray() {
             return new int[]{bodyDisplayId, textDisplayId, interactionId};
         }
+
+        /**
+         * Returns {@code true} if {@code entityId} belongs to this set and matches its deterministic child UUID.
+         */
+        boolean matchesChildUuid(final int entityId, final UUID uuid) {
+            if (entityId == bodyDisplayId) {
+                return bodyUuid.equals(uuid);
+            }
+            if (entityId == textDisplayId) {
+                return textUuid.equals(uuid);
+            }
+            if (entityId == interactionId) {
+                return interactionUuid.equals(uuid);
+            }
+            return false;
+        }
     }
 
-    private final AtomicInteger entityIdGenerator = new AtomicInteger(1_500_000_000);
+    private static final class PlayerVisualState {
+        volatile UUID worldId;
+        final Map<UUID, ClientEntitySet> spawnedByAetheryte = new ConcurrentHashMap<>();
+        final Map<Integer, ClientEntitySet> spawnedByEntityId = new ConcurrentHashMap<>();
+        final Map<Integer, AtomicInteger> pendingSelfDestroys = new ConcurrentHashMap<>();
+        final Set<ClientEntitySet> pendingRecoveries = ConcurrentHashMap.newKeySet();
+
+        PlayerVisualState(final UUID worldId) {
+            this.worldId = worldId;
+        }
+    }
+
+    private static final class RecoveryRateLimiter {
+        private boolean windowInitialized;
+        private long windowStartMillis;
+        private int recoveriesInWindow;
+        private boolean warnInitialized;
+        private long lastWarnMillis;
+
+        synchronized boolean tryAcquire(final long nowMillis) {
+            if (!windowInitialized || (nowMillis - windowStartMillis) >= RECOVERY_WINDOW_MS) {
+                windowInitialized = true;
+                windowStartMillis = nowMillis;
+                recoveriesInWindow = 1;
+                return true;
+            }
+            if (recoveriesInWindow >= MAX_RECOVERIES_PER_WINDOW) {
+                return false;
+            }
+            recoveriesInWindow++;
+            return true;
+        }
+
+        synchronized boolean shouldWarn(final long nowMillis) {
+            if (!warnInitialized || (nowMillis - lastWarnMillis) >= COLLISION_LOG_COOLDOWN_MS) {
+                warnInitialized = true;
+                lastWarnMillis = nowMillis;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    private final Logger logger;
+    private final EntityIdAllocator entityIdAllocator;
+    private final AtomicInteger emergencyFallbackCounter = new AtomicInteger(
+            ThreadLocalRandom.current().nextInt(FALLBACK_ID_MIN, FALLBACK_ID_BOUND)
+    );
+    private final PacketSender packetSender;
+    private final Supplier<Collection<? extends Player>> onlinePlayersSupplier;
+    private final BiConsumer<Player, Runnable> playerTaskRunner;
+    private final LongSupplier clockMillisSupplier;
+    private final BooleanSupplier packetRuntimeReady;
+
     private final Map<UUID, ClientEntitySet> entitiesByAetheryte = new ConcurrentHashMap<>();
-    private final Map<Integer, UUID> aetheryteByEntityId = new ConcurrentHashMap<>();
+    private final Map<UUID, Aetheryte> latestAetheryteById = new ConcurrentHashMap<>();
+    private final Map<UUID, Map<Integer, UUID>> aetheryteByWorldAndEntityId = new ConcurrentHashMap<>();
+    private final Map<UUID, Set<Integer>> collidedIdsByWorld = new ConcurrentHashMap<>();
+    private final Map<UUID, RecoveryRateLimiter> recoveryLimitersByAetheryte = new ConcurrentHashMap<>();
+    private final Map<UUID, PlayerVisualState> visualStateByPlayer = new ConcurrentHashMap<>();
     private final Map<UUID, Long> lastInteractMillisByPlayer = new ConcurrentHashMap<>();
     private final Map<String, Integer> blockStateIdCache = new ConcurrentHashMap<>();
+
     private final VariationRegistry variationRegistry;
     private final Messages messages;
     private final Predicate<UUID> externalModelPredicate;
     private volatile float viewRangeMultiplier;
     private volatile @Nullable BiConsumer<Player, UUID> interactionHandler;
-    private @Nullable PacketListenerCommon registeredListener;
+    private @Nullable PacketListenerCommon registeredInteractListener;
+    private @Nullable PacketListenerCommon registeredCollisionMonitorListener;
 
     /**
      * Creates a new {@link PacketEventsHologramService} with default variations and messages.
@@ -146,11 +258,148 @@ public final class PacketEventsHologramService implements HologramService {
             final Messages messages,
             final Predicate<UUID> externalModelPredicate
     ) {
+        this(
+                viewDistanceBlocks,
+                variationRegistry,
+                messages,
+                externalModelPredicate,
+                DEFAULT_LOGGER,
+                createDefaultEntityIdAllocator(),
+                PacketEventsHologramService::sendLivePacket,
+                PacketEventsHologramService::getLiveOnlinePlayers,
+                createPlayerTaskRunner(null),
+                System::currentTimeMillis,
+                PacketEventsHologramService::isLivePacketRuntimeReady,
+                true
+        );
+    }
+
+    /**
+     * Creates a new {@link PacketEventsHologramService} bound to a {@link Plugin} for Folia-safe recovery scheduling
+     * and plugin logging.
+     */
+    public PacketEventsHologramService(
+            final Plugin plugin,
+            final double viewDistanceBlocks,
+            final VariationRegistry variationRegistry,
+            final Messages messages,
+            final Predicate<UUID> externalModelPredicate
+    ) {
+        this(
+                viewDistanceBlocks,
+                variationRegistry,
+                messages,
+                externalModelPredicate,
+                plugin.getSLF4JLogger(),
+                createDefaultEntityIdAllocator(),
+                PacketEventsHologramService::sendLivePacket,
+                PacketEventsHologramService::getLiveOnlinePlayers,
+                createPlayerTaskRunner(plugin),
+                System::currentTimeMillis,
+                PacketEventsHologramService::isLivePacketRuntimeReady,
+                true
+        );
+    }
+
+    /**
+     * Package-private constructor for unit tests injecting allocator, packet sender, player supplier, task runner, and clock.
+     */
+    PacketEventsHologramService(
+            final double viewDistanceBlocks,
+            final VariationRegistry variationRegistry,
+            final Messages messages,
+            final Predicate<UUID> externalModelPredicate,
+            final Logger logger,
+            final EntityIdAllocator entityIdAllocator,
+            final PacketSender packetSender,
+            final Supplier<Collection<? extends Player>> onlinePlayersSupplier,
+            final BiConsumer<Player, Runnable> playerTaskRunner,
+            final LongSupplier clockMillisSupplier,
+            final BooleanSupplier packetRuntimeReady,
+            final boolean registerPacketListeners
+    ) {
         this.variationRegistry = variationRegistry;
         this.messages = messages;
         this.externalModelPredicate = externalModelPredicate;
+        this.logger = logger;
+        this.entityIdAllocator = entityIdAllocator;
+        this.packetSender = packetSender;
+        this.onlinePlayersSupplier = onlinePlayersSupplier;
+        this.playerTaskRunner = playerTaskRunner;
+        this.clockMillisSupplier = clockMillisSupplier;
+        this.packetRuntimeReady = packetRuntimeReady;
         this.viewRangeMultiplier = (float) Math.max(0.05, viewDistanceBlocks / BASE_VIEW_RANGE_BLOCKS);
-        registerPacketListenerIfReady();
+        if (registerPacketListeners) {
+            registerPacketListenersIfReady();
+        }
+    }
+
+    static EntityIdAllocator createDefaultEntityIdAllocator() {
+        final AtomicInteger fallbackCounter = new AtomicInteger(
+                ThreadLocalRandom.current().nextInt(FALLBACK_ID_MIN, FALLBACK_ID_BOUND)
+        );
+        return world -> {
+            final int serverId = tryAllocateServerEntityId(world);
+            if (serverId > 0) {
+                return serverId;
+            }
+            return nextFallbackEntityId(fallbackCounter);
+        };
+    }
+
+    @SuppressWarnings("deprecation")
+    private static int tryAllocateServerEntityId(final World world) {
+        try {
+            if (Bukkit.getServer() == null) {
+                return -1;
+            }
+            return Bukkit.getUnsafe().nextEntityId(world);
+        } catch (final Throwable ignored) {
+            return -1;
+        }
+    }
+
+    static int nextFallbackEntityId(final AtomicInteger counter) {
+        return counter.getAndUpdate(v -> (v <= 0 || v == Integer.MAX_VALUE) ? FALLBACK_ID_MIN : v + 1);
+    }
+
+    private static boolean sendLivePacket(final Player player, final PacketWrapper<?> packet) {
+        final PacketEventsAPI<?> api = PacketEvents.getAPI();
+        if (api == null || !api.isInitialized()) {
+            return false;
+        }
+        if (api.getPlayerManager().getChannel(player) == null) {
+            return false;
+        }
+        api.getPlayerManager().sendPacket(player, packet);
+        return true;
+    }
+
+    private static boolean isLivePacketRuntimeReady() {
+        final PacketEventsAPI<?> api = PacketEvents.getAPI();
+        return api != null && api.isInitialized();
+    }
+
+    private static Collection<? extends Player> getLiveOnlinePlayers() {
+        return Bukkit.getServer() == null ? List.of() : Bukkit.getOnlinePlayers();
+    }
+
+    private static BiConsumer<Player, Runnable> createPlayerTaskRunner(final @Nullable Plugin plugin) {
+        if (plugin == null) {
+            return (player, task) -> task.run();
+        }
+        return (player, task) -> {
+            if (!plugin.isEnabled()) {
+                return;
+            }
+            try {
+                player.getScheduler().run(plugin, scheduled -> task.run(), null);
+            } catch (final Throwable ignored) {
+                if (Bukkit.getServer() == null) {
+                    task.run();
+                }
+            }
+        };
     }
 
     @Override
@@ -160,71 +409,319 @@ public final class PacketEventsHologramService implements HologramService {
     }
 
     /**
-     * Registers a PacketEvents packet listener for {@code INTERACT_ENTITY} packets if PacketEvents API is available.
+     * Registers PacketEvents listeners for {@code INTERACT_ENTITY} handling and outgoing entity ID collision monitoring.
      */
-    private void registerPacketListenerIfReady() {
+    private void registerPacketListenersIfReady() {
         final PacketEventsAPI<?> api = PacketEvents.getAPI();
-        if (api == null) {
+        if (api == null || api.getEventManager() == null) {
             return;
         }
-        final PacketListenerAbstract listener = new PacketListenerAbstract(PacketListenerPriority.NORMAL) {
+        final PacketListenerAbstract interactListener = new PacketListenerAbstract(PacketListenerPriority.NORMAL) {
             @Override
             public void onPacketReceive(final PacketReceiveEvent event) {
                 if (event.getPacketType() != PacketType.Play.Client.INTERACT_ENTITY) {
                     return;
                 }
+                final User user = event.getUser();
+                final UUID userId = user != null ? user.getUUID() : null;
+                if (userId == null) {
+                    return;
+                }
                 final WrapperPlayClientInteractEntity wrapper = new WrapperPlayClientInteractEntity(event);
-                final UUID targetAetheryteId = aetheryteByEntityId.get(wrapper.getEntityId());
-                if (targetAetheryteId == null) {
-                    return;
-                }
-                event.setCancelled(true);
-                final BiConsumer<Player, UUID> handler = interactionHandler;
-                if (handler == null) {
-                    return;
-                }
-                final WrapperPlayClientInteractEntity.InteractAction action = wrapper.getAction();
-                // In Minecraft 26.1+, ServerboundInteractPacket always decodes as INTERACT_AT in PacketEvents
-                if ((action == WrapperPlayClientInteractEntity.InteractAction.INTERACT
-                        || action == WrapperPlayClientInteractEntity.InteractAction.INTERACT_AT)
-                        && wrapper.getHand() == InteractionHand.MAIN_HAND) {
-                    final Player player = resolveBukkitPlayer(event);
-                    if (player != null && shouldTriggerInteraction(player.getUniqueId())) {
-                        handler.accept(player, targetAetheryteId);
-                    }
+                if (handleIncomingInteract(
+                        userId,
+                        event.getPlayer() instanceof Player player ? player : null,
+                        wrapper.getEntityId(),
+                        wrapper.getAction(),
+                        wrapper.getHand()
+                )) {
+                    event.setCancelled(true);
                 }
             }
 
             @Override
             public void onUserDisconnect(final UserDisconnectEvent event) {
-                if (event.getUser() != null && event.getUser().getUUID() != null) {
-                    lastInteractMillisByPlayer.remove(event.getUser().getUUID());
+                final User user = event.getUser();
+                if (user != null && user.getUUID() != null) {
+                    handleUserDisconnect(user.getUUID());
                 }
             }
         };
-        api.getEventManager().registerListener(listener);
-        this.registeredListener = listener;
+        final PacketListenerAbstract monitorListener = new PacketListenerAbstract(PacketListenerPriority.MONITOR) {
+            @Override
+            public void onPacketSend(final PacketSendEvent event) {
+                final var packetType = event.getPacketType();
+                if (packetType != PacketType.Play.Server.SPAWN_ENTITY
+                        && packetType != PacketType.Play.Server.DESTROY_ENTITIES) {
+                    return;
+                }
+                final User user = event.getUser();
+                final UUID userId = user != null ? user.getUUID() : null;
+                if (userId == null) {
+                    return;
+                }
+                final PlayerVisualState state = visualStateByPlayer.get(userId);
+                if (state == null || (state.spawnedByEntityId.isEmpty() && state.pendingSelfDestroys.isEmpty())) {
+                    return;
+                }
+                final @Nullable Player eventPlayer = event.getPlayer() instanceof Player player ? player : null;
+                if (packetType == PacketType.Play.Server.SPAWN_ENTITY) {
+                    if (event.isCancelled() || state.spawnedByEntityId.isEmpty()) {
+                        return;
+                    }
+                    final WrapperPlayServerSpawnEntity wrapper = new WrapperPlayServerSpawnEntity(event);
+                    handleOutgoingSpawnEntity(
+                            userId,
+                            eventPlayer,
+                            wrapper.getEntityId(),
+                            wrapper.getUUID(),
+                            false
+                    );
+                } else {
+                    final WrapperPlayServerDestroyEntities wrapper = new WrapperPlayServerDestroyEntities(event);
+                    handleOutgoingDestroyEntities(
+                            userId,
+                            eventPlayer,
+                            wrapper.getEntityIds(),
+                            event.isCancelled()
+                    );
+                }
+            }
+        };
+        api.getEventManager().registerListener(interactListener);
+        api.getEventManager().registerListener(monitorListener);
+        this.registeredInteractListener = interactListener;
+        this.registeredCollisionMonitorListener = monitorListener;
     }
 
-    /**
-     * Resolves the Bukkit {@link Player} from a PacketEvents {@link PacketReceiveEvent}.
-     */
-    private static @Nullable Player resolveBukkitPlayer(final PacketReceiveEvent event) {
-        final Object rawPlayer = event.getPlayer();
-        if (rawPlayer instanceof Player player) {
-            return player;
+    boolean handleIncomingInteract(
+            final UUID userId,
+            final @Nullable Player eventPlayer,
+            final int entityId,
+            final WrapperPlayClientInteractEntity.InteractAction action,
+            final InteractionHand hand
+    ) {
+        final PlayerVisualState state = visualStateByPlayer.get(userId);
+        final ClientEntitySet targetSet = state != null ? state.spawnedByEntityId.get(entityId) : null;
+        if (targetSet == null) {
+            return false;
         }
-        if (event.getUser() != null && event.getUser().getUUID() != null) {
-            return Bukkit.getPlayer(event.getUser().getUUID());
+        final BiConsumer<Player, UUID> handler = interactionHandler;
+        if (handler == null) {
+            return true;
         }
-        return null;
+        // In Minecraft 26.1+, ServerboundInteractPacket always decodes as INTERACT_AT in PacketEvents
+        if ((action == WrapperPlayClientInteractEntity.InteractAction.INTERACT
+                || action == WrapperPlayClientInteractEntity.InteractAction.INTERACT_AT)
+                && hand == InteractionHand.MAIN_HAND) {
+            final Player player = resolvePlayer(userId, eventPlayer);
+            if (player != null && shouldTriggerInteraction(userId)) {
+                handler.accept(player, targetSet.aetheryteId());
+            }
+        }
+        return true;
+    }
+
+    void handleUserDisconnect(final UUID userId) {
+        lastInteractMillisByPlayer.remove(userId);
+        visualStateByPlayer.remove(userId);
+    }
+
+    void handleOutgoingSpawnEntity(
+            final UUID userId,
+            final @Nullable Player eventPlayer,
+            final int entityId,
+            final Optional<UUID> packetUuid,
+            final boolean cancelled
+    ) {
+        if (cancelled) {
+            return;
+        }
+        final PlayerVisualState state = visualStateByPlayer.get(userId);
+        if (state == null) {
+            return;
+        }
+        final ClientEntitySet set = state.spawnedByEntityId.get(entityId);
+        if (set == null) {
+            return;
+        }
+        if (packetUuid.isPresent() && set.matchesChildUuid(entityId, packetUuid.get())) {
+            return;
+        }
+        if (!state.spawnedByEntityId.remove(entityId, set)) {
+            return;
+        }
+        removeWorldEntityMapping(set.worldId(), entityId, set.aetheryteId());
+        recordCollidedId(set.worldId(), entityId);
+        scheduleCollisionRecovery(userId, eventPlayer, state, set, entityId, "SPAWN_ENTITY");
+    }
+
+    void handleOutgoingDestroyEntities(
+            final UUID userId,
+            final @Nullable Player eventPlayer,
+            final int @Nullable [] entityIds,
+            final boolean cancelled
+    ) {
+        if (entityIds == null || entityIds.length == 0) {
+            return;
+        }
+        final PlayerVisualState state = visualStateByPlayer.get(userId);
+        if (state == null) {
+            return;
+        }
+        Map<ClientEntitySet, Integer> affectedSets = null;
+        for (final int id : entityIds) {
+            if (consumeSelfDestroy(state, id)) {
+                continue;
+            }
+            if (cancelled) {
+                continue;
+            }
+            final ClientEntitySet set = state.spawnedByEntityId.get(id);
+            if (set != null && state.spawnedByEntityId.remove(id, set)) {
+                removeWorldEntityMapping(set.worldId(), id, set.aetheryteId());
+                recordCollidedId(set.worldId(), id);
+                if (affectedSets == null) {
+                    affectedSets = new HashMap<>(4);
+                }
+                affectedSets.putIfAbsent(set, id);
+            }
+        }
+        if (affectedSets != null) {
+            for (final Map.Entry<ClientEntitySet, Integer> entry : affectedSets.entrySet()) {
+                scheduleCollisionRecovery(
+                        userId,
+                        eventPlayer,
+                        state,
+                        entry.getKey(),
+                        entry.getValue(),
+                        "DESTROY_ENTITIES"
+                );
+            }
+        }
+    }
+
+    private void scheduleCollisionRecovery(
+            final UUID userId,
+            final @Nullable Player eventPlayer,
+            final PlayerVisualState state,
+            final ClientEntitySet oldSet,
+            final int collidingEntityId,
+            final String packetKind
+    ) {
+        if (!state.pendingRecoveries.add(oldSet)) {
+            return;
+        }
+        final Player targetPlayer = resolvePlayer(userId, eventPlayer);
+        if (targetPlayer == null) {
+            state.pendingRecoveries.remove(oldSet);
+            return;
+        }
+        try {
+            playerTaskRunner.accept(
+                    targetPlayer,
+                    () -> recoverCollision(userId, targetPlayer, state, oldSet, collidingEntityId, packetKind)
+            );
+        } catch (final Throwable t) {
+            state.pendingRecoveries.remove(oldSet);
+        }
+    }
+
+    private void recoverCollision(
+            final UUID userId,
+            final Player targetPlayer,
+            final PlayerVisualState state,
+            final ClientEntitySet oldSet,
+            final int collidingEntityId,
+            final String packetKind
+    ) {
+        state.pendingRecoveries.remove(oldSet);
+        if (!targetPlayer.isOnline()) {
+            return;
+        }
+        final World world = targetPlayer.getWorld();
+        if (world == null || !world.getUID().equals(oldSet.worldId())) {
+            return;
+        }
+        if (visualStateByPlayer.get(userId) != state) {
+            return;
+        }
+        if (!oldSet.equals(state.spawnedByAetheryte.get(oldSet.aetheryteId()))) {
+            return;
+        }
+        final Aetheryte latest = latestAetheryteById.get(oldSet.aetheryteId());
+        if (latest == null || !latest.worldId().equals(oldSet.worldId())) {
+            return;
+        }
+
+        final RecoveryRateLimiter limiter = recoveryLimitersByAetheryte.computeIfAbsent(
+                oldSet.aetheryteId(),
+                ignored -> new RecoveryRateLimiter()
+        );
+        final long now = clockMillisSupplier.getAsLong();
+        final boolean[] rateLimited = {false};
+        final boolean[] reallocated = {false};
+        final ClientEntitySet newSet = entitiesByAetheryte.compute(oldSet.aetheryteId(), (id, current) -> {
+            if (current == null) {
+                return null;
+            }
+            if (!current.equals(oldSet)) {
+                return current;
+            }
+            if (!limiter.tryAcquire(now)) {
+                rateLimited[0] = true;
+                return current;
+            }
+            final ClientEntitySet replacement = allocateEntitySet(id, world, oldSet.generation() + 1);
+            unregisterWorldEntityMapping(oldSet);
+            registerWorldEntityMapping(replacement);
+            reallocated[0] = true;
+            return replacement;
+        });
+        if (newSet == null || rateLimited[0]) {
+            if (rateLimited[0] && limiter.shouldWarn(now)) {
+                logger.warn(
+                        "Entity ID collision recovery rate-limited for Aetheryte '{}' ({}) in world {} on {} (entityId={}).",
+                        latest.name(),
+                        latest.id(),
+                        world.getName(),
+                        packetKind,
+                        collidingEntityId
+                );
+            }
+            return;
+        }
+
+        final int[] survivingSiblingIds = detachOwnedEntityIds(state, oldSet);
+        state.spawnedByAetheryte.remove(oldSet.aetheryteId(), oldSet);
+        sendDestroyPacket(targetPlayer, state, survivingSiblingIds);
+        sendSpawnPackets(targetPlayer, latest);
+
+        if (reallocated[0] && limiter.shouldWarn(now)) {
+            logger.warn(
+                    "Detected PacketEvents entity ID collision for Aetheryte '{}' ({}) in world {} via {} (colliding entityId={}); reallocated new interaction entityId={}.",
+                    latest.name(),
+                    latest.id(),
+                    world.getName(),
+                    packetKind,
+                    collidingEntityId,
+                    newSet.interactionId()
+            );
+        }
+    }
+
+    private static @Nullable Player resolvePlayer(final UUID userId, final @Nullable Player eventPlayer) {
+        if (eventPlayer != null) {
+            return eventPlayer;
+        }
+        return Bukkit.getServer() != null ? Bukkit.getPlayer(userId) : null;
     }
 
     /**
      * Debounces duplicate {@code INTERACT_AT} + {@code INTERACT} packet pairs from a single right-click.
      */
     private boolean shouldTriggerInteraction(final UUID playerId) {
-        final long now = System.currentTimeMillis();
+        final long now = clockMillisSupplier.getAsLong();
         final boolean[] allowed = {false};
         lastInteractMillisByPlayer.compute(playerId, (id, previous) -> {
             if (previous == null || (now - previous) >= INTERACT_DEBOUNCE_MS) {
@@ -237,30 +734,128 @@ public final class PacketEventsHologramService implements HologramService {
     }
 
     /**
-     * Returns or allocates the bundle of client-side entity IDs for the given Aetheryte UUID.
+     * Returns or allocates the bundle of client-side entity IDs for the given Aetheryte in its world.
      */
-    private ClientEntitySet getOrCreateEntitySet(final UUID aetheryteId) {
-        return entitiesByAetheryte.computeIfAbsent(aetheryteId, id -> {
-            final int bodyId = entityIdGenerator.getAndIncrement();
-            final int textId = entityIdGenerator.getAndIncrement();
-            final int interactionId = entityIdGenerator.getAndIncrement();
-            aetheryteByEntityId.put(bodyId, id);
-            aetheryteByEntityId.put(textId, id);
-            aetheryteByEntityId.put(interactionId, id);
-            return new ClientEntitySet(
-                    bodyId,
-                    textId,
-                    interactionId,
-                    deriveChildUuid(id, "body"),
-                    deriveChildUuid(id, "text"),
-                    deriveChildUuid(id, "interaction")
-            );
+    private ClientEntitySet getOrCreateEntitySet(final Aetheryte aetheryte, final World world) {
+        final UUID worldId = world.getUID();
+        return entitiesByAetheryte.compute(aetheryte.id(), (id, existing) -> {
+            if (existing != null && existing.worldId().equals(worldId)) {
+                return existing;
+            }
+            if (existing != null) {
+                unregisterWorldEntityMapping(existing);
+            }
+            final int nextGeneration = existing == null ? 0 : existing.generation() + 1;
+            final ClientEntitySet created = allocateEntitySet(id, world, nextGeneration);
+            registerWorldEntityMapping(created);
+            return created;
         });
+    }
+
+    private ClientEntitySet allocateEntitySet(final UUID aetheryteId, final World world, final int generation) {
+        final UUID worldId = world.getUID();
+        final Set<Integer> localTaken = new HashSet<>(6);
+        final int bodyId = allocateDistinctEntityId(world, worldId, localTaken);
+        final int textId = allocateDistinctEntityId(world, worldId, localTaken);
+        final int interactionId = allocateDistinctEntityId(world, worldId, localTaken);
+        return new ClientEntitySet(
+                aetheryteId,
+                worldId,
+                generation,
+                bodyId,
+                textId,
+                interactionId,
+                deriveChildUuid(aetheryteId, "body", generation),
+                deriveChildUuid(aetheryteId, "text", generation),
+                deriveChildUuid(aetheryteId, "interaction", generation)
+        );
+    }
+
+    private int allocateDistinctEntityId(final World world, final UUID worldId, final Set<Integer> localTaken) {
+        final Map<Integer, UUID> worldIds = aetheryteByWorldAndEntityId.get(worldId);
+        final Set<Integer> collided = collidedIdsByWorld.get(worldId);
+        for (int attempt = 0; attempt < MAX_ENTITY_ID_ATTEMPTS; attempt++) {
+            final int candidate = entityIdAllocator.nextEntityId(world);
+            if (candidate <= 0 || localTaken.contains(candidate)) {
+                continue;
+            }
+            if (worldIds != null && worldIds.containsKey(candidate)) {
+                continue;
+            }
+            if (collided != null && collided.contains(candidate)) {
+                continue;
+            }
+            localTaken.add(candidate);
+            return candidate;
+        }
+        for (int attempt = 0; attempt < MAX_ENTITY_ID_ATTEMPTS; attempt++) {
+            final int candidate = nextFallbackEntityId(emergencyFallbackCounter);
+            if (!localTaken.contains(candidate) && (worldIds == null || !worldIds.containsKey(candidate))) {
+                localTaken.add(candidate);
+                return candidate;
+            }
+        }
+        final int candidate = nextFallbackEntityId(emergencyFallbackCounter);
+        localTaken.add(candidate);
+        return candidate;
+    }
+
+    private void registerWorldEntityMapping(final ClientEntitySet set) {
+        final Map<Integer, UUID> worldMap = aetheryteByWorldAndEntityId.computeIfAbsent(
+                set.worldId(),
+                ignored -> new ConcurrentHashMap<>()
+        );
+        worldMap.put(set.bodyDisplayId(), set.aetheryteId());
+        worldMap.put(set.textDisplayId(), set.aetheryteId());
+        worldMap.put(set.interactionId(), set.aetheryteId());
+    }
+
+    private void unregisterWorldEntityMapping(final ClientEntitySet set) {
+        final Map<Integer, UUID> worldMap = aetheryteByWorldAndEntityId.get(set.worldId());
+        if (worldMap == null) {
+            return;
+        }
+        worldMap.remove(set.bodyDisplayId(), set.aetheryteId());
+        worldMap.remove(set.textDisplayId(), set.aetheryteId());
+        worldMap.remove(set.interactionId(), set.aetheryteId());
+    }
+
+    private void removeWorldEntityMapping(final UUID worldId, final int entityId, final UUID aetheryteId) {
+        final Map<Integer, UUID> worldMap = aetheryteByWorldAndEntityId.get(worldId);
+        if (worldMap != null) {
+            worldMap.remove(entityId, aetheryteId);
+        }
+    }
+
+    private void recordCollidedId(final UUID worldId, final int entityId) {
+        final Set<Integer> collided = collidedIdsByWorld.computeIfAbsent(
+                worldId,
+                ignored -> ConcurrentHashMap.newKeySet()
+        );
+        if (collided.size() >= MAX_COLLIDED_IDS_PER_WORLD) {
+            collided.clear();
+        }
+        collided.add(entityId);
     }
 
     @Override
     public Optional<UUID> resolveInteractionTarget(final int entityId) {
-        return Optional.ofNullable(aetheryteByEntityId.get(entityId));
+        for (final Map<Integer, UUID> worldMap : aetheryteByWorldAndEntityId.values()) {
+            final UUID match = worldMap.get(entityId);
+            if (match != null) {
+                return Optional.of(match);
+            }
+        }
+        return Optional.empty();
+    }
+
+    @Override
+    public Optional<UUID> resolveInteractionTarget(final UUID worldId, final int entityId) {
+        final Map<Integer, UUID> worldMap = aetheryteByWorldAndEntityId.get(worldId);
+        if (worldMap == null) {
+            return Optional.empty();
+        }
+        return Optional.ofNullable(worldMap.get(entityId));
     }
 
     @Override
@@ -270,18 +865,19 @@ public final class PacketEventsHologramService implements HologramService {
 
     @Override
     public void removePlayer(final UUID playerId) {
-        lastInteractMillisByPlayer.remove(playerId);
+        handleUserDisconnect(playerId);
     }
 
     @Override
     public void showAetheryte(final Aetheryte aetheryte) {
-        final PacketEventsAPI<?> api = PacketEvents.getAPI();
-        if (api == null || !api.isInitialized()) {
+        if (!packetRuntimeReady.getAsBoolean()) {
             return;
         }
-        for (final Player player : Bukkit.getOnlinePlayers()) {
-            if (player.getWorld().getUID().equals(aetheryte.worldId())) {
-                sendSpawnPackets(api, player, aetheryte);
+        latestAetheryteById.put(aetheryte.id(), aetheryte);
+        for (final Player player : onlinePlayersSupplier.get()) {
+            final World world = player.getWorld();
+            if (world != null && world.getUID().equals(aetheryte.worldId())) {
+                sendSpawnPackets(player, aetheryte);
             }
         }
     }
@@ -289,100 +885,282 @@ public final class PacketEventsHologramService implements HologramService {
     @Override
     public void hideAetheryte(final UUID aetheryteId) {
         final ClientEntitySet set = entitiesByAetheryte.remove(aetheryteId);
-        if (set == null) {
-            return;
+        latestAetheryteById.remove(aetheryteId);
+        recoveryLimitersByAetheryte.remove(aetheryteId);
+        if (set != null) {
+            unregisterWorldEntityMapping(set);
         }
-        aetheryteByEntityId.remove(set.bodyDisplayId());
-        aetheryteByEntityId.remove(set.textDisplayId());
-        aetheryteByEntityId.remove(set.interactionId());
 
-        final PacketEventsAPI<?> api = PacketEvents.getAPI();
-        if (api == null || !api.isInitialized()) {
-            return;
+        final boolean runtimeReady = packetRuntimeReady.getAsBoolean();
+        for (final Player player : onlinePlayersSupplier.get()) {
+            final UUID playerId = player.getUniqueId();
+            if (playerId == null) {
+                continue;
+            }
+            final PlayerVisualState state = visualStateByPlayer.get(playerId);
+            if (state == null) {
+                continue;
+            }
+            final ClientEntitySet playerSet = state.spawnedByAetheryte.remove(aetheryteId);
+            if (playerSet == null) {
+                continue;
+            }
+            state.pendingRecoveries.remove(playerSet);
+            final int[] ownedIds = detachOwnedEntityIds(state, playerSet);
+            final World world = player.getWorld();
+            if (runtimeReady && world != null && world.getUID().equals(playerSet.worldId())) {
+                sendDestroyPacket(player, state, ownedIds);
+            }
         }
-        final WrapperPlayServerDestroyEntities destroyPacket = new WrapperPlayServerDestroyEntities(set.toArray());
-        for (final Player player : Bukkit.getOnlinePlayers()) {
-            api.getPlayerManager().sendPacket(player, destroyPacket);
+
+        for (final PlayerVisualState state : visualStateByPlayer.values()) {
+            final ClientEntitySet staleSet = state.spawnedByAetheryte.remove(aetheryteId);
+            if (staleSet != null) {
+                state.pendingRecoveries.remove(staleSet);
+                detachOwnedEntityIds(state, staleSet);
+            }
         }
     }
 
     @Override
     public void refreshPlayer(final Player player, final Collection<Aetheryte> worldAetherytes) {
-        final PacketEventsAPI<?> api = PacketEvents.getAPI();
-        if (api == null || !api.isInitialized()) {
+        if (!packetRuntimeReady.getAsBoolean()) {
             return;
         }
-        if (!entitiesByAetheryte.isEmpty()) {
-            final int[] allIds = collectAllEntityIds();
-            api.getPlayerManager().sendPacket(player, new WrapperPlayServerDestroyEntities(allIds));
+        final UUID playerId = player.getUniqueId();
+        final World world = player.getWorld();
+        if (playerId == null || world == null) {
+            return;
+        }
+        final UUID currentWorldId = world.getUID();
+        final PlayerVisualState state = visualStateByPlayer.get(playerId);
+        if (state != null) {
+            final int[] sameWorldOwnedIds;
+            synchronized (state) {
+                if (currentWorldId.equals(state.worldId)) {
+                    sameWorldOwnedIds = toIntArray(state.spawnedByEntityId.keySet());
+                    state.spawnedByAetheryte.clear();
+                    state.spawnedByEntityId.clear();
+                    state.pendingRecoveries.clear();
+                } else {
+                    // Client RESPAWN already cleared entities from the previous dimension;
+                    // never send old-world entity IDs in the new dimension.
+                    sameWorldOwnedIds = EMPTY_INT_ARRAY;
+                    state.spawnedByAetheryte.clear();
+                    state.spawnedByEntityId.clear();
+                    state.pendingSelfDestroys.clear();
+                    state.pendingRecoveries.clear();
+                    state.worldId = currentWorldId;
+                }
+            }
+            sendDestroyPacket(player, state, sameWorldOwnedIds);
         }
         for (final Aetheryte aetheryte : worldAetherytes) {
-            sendSpawnPackets(api, player, aetheryte);
+            if (currentWorldId.equals(aetheryte.worldId())) {
+                sendSpawnPackets(player, aetheryte);
+            }
         }
     }
 
     @Override
     public void showAetheryteToPlayer(final Player player, final Aetheryte aetheryte) {
-        final PacketEventsAPI<?> api = PacketEvents.getAPI();
-        if (api == null || !api.isInitialized()) {
+        if (!packetRuntimeReady.getAsBoolean()) {
             return;
         }
-        if (player.getWorld().getUID().equals(aetheryte.worldId())) {
-            sendSpawnPackets(api, player, aetheryte);
+        final World world = player.getWorld();
+        if (world != null && world.getUID().equals(aetheryte.worldId())) {
+            sendSpawnPackets(player, aetheryte);
         }
     }
 
     @Override
     public void hideAetheryteFromPlayer(final Player player, final Aetheryte aetheryte) {
-        final ClientEntitySet set = entitiesByAetheryte.get(aetheryte.id());
-        if (set == null) {
+        final UUID playerId = player.getUniqueId();
+        if (playerId == null) {
             return;
         }
-        final PacketEventsAPI<?> api = PacketEvents.getAPI();
-        if (api == null || !api.isInitialized()) {
+        final PlayerVisualState state = visualStateByPlayer.get(playerId);
+        if (state == null || !aetheryte.worldId().equals(state.worldId)) {
             return;
         }
-        final WrapperPlayServerDestroyEntities destroyPacket = new WrapperPlayServerDestroyEntities(set.toArray());
-        api.getPlayerManager().sendPacket(player, destroyPacket);
+        final ClientEntitySet playerSet = state.spawnedByAetheryte.remove(aetheryte.id());
+        if (playerSet == null) {
+            return;
+        }
+        state.pendingRecoveries.remove(playerSet);
+        final int[] ownedIds = detachOwnedEntityIds(state, playerSet);
+        if (packetRuntimeReady.getAsBoolean()) {
+            sendDestroyPacket(player, state, ownedIds);
+        }
+    }
+
+    @Override
+    public void unloadWorld(final UUID worldId) {
+        final List<UUID> removedAetherytes = new ArrayList<>();
+        entitiesByAetheryte.entrySet().removeIf(entry -> {
+            if (entry.getValue().worldId().equals(worldId)) {
+                removedAetherytes.add(entry.getKey());
+                return true;
+            }
+            return false;
+        });
+        latestAetheryteById.entrySet().removeIf(entry -> {
+            if (entry.getValue().worldId().equals(worldId)) {
+                removedAetherytes.add(entry.getKey());
+                return true;
+            }
+            return false;
+        });
+        for (final UUID aetheryteId : removedAetherytes) {
+            latestAetheryteById.remove(aetheryteId);
+            recoveryLimitersByAetheryte.remove(aetheryteId);
+        }
+        aetheryteByWorldAndEntityId.remove(worldId);
+        collidedIdsByWorld.remove(worldId);
+        visualStateByPlayer.entrySet().removeIf(entry -> worldId.equals(entry.getValue().worldId));
     }
 
     @Override
     public void destroyAll() {
         final PacketEventsAPI<?> api = PacketEvents.getAPI();
-        if (registeredListener != null && api != null) {
-            api.getEventManager().unregisterListener(registeredListener);
-            registeredListener = null;
+        if (registeredInteractListener != null && api != null) {
+            api.getEventManager().unregisterListener(registeredInteractListener);
+            registeredInteractListener = null;
+        }
+        if (registeredCollisionMonitorListener != null && api != null) {
+            api.getEventManager().unregisterListener(registeredCollisionMonitorListener);
+            registeredCollisionMonitorListener = null;
         }
         lastInteractMillisByPlayer.clear();
         blockStateIdCache.clear();
-        if (entitiesByAetheryte.isEmpty()) {
-            return;
-        }
-        final int[] allIds = collectAllEntityIds();
         entitiesByAetheryte.clear();
-        aetheryteByEntityId.clear();
-        if (api == null || !api.isInitialized()) {
+        latestAetheryteById.clear();
+        aetheryteByWorldAndEntityId.clear();
+        collidedIdsByWorld.clear();
+        recoveryLimitersByAetheryte.clear();
+
+        final Map<UUID, PlayerVisualState> snapshot = new HashMap<>(visualStateByPlayer);
+        visualStateByPlayer.clear();
+        if (!packetRuntimeReady.getAsBoolean() || snapshot.isEmpty()) {
             return;
         }
-        final WrapperPlayServerDestroyEntities destroyPacket = new WrapperPlayServerDestroyEntities(allIds);
-        for (final Player player : Bukkit.getOnlinePlayers()) {
-            api.getPlayerManager().sendPacket(player, destroyPacket);
+        for (final Player player : onlinePlayersSupplier.get()) {
+            final UUID playerId = player.getUniqueId();
+            final World world = player.getWorld();
+            if (playerId == null || world == null) {
+                continue;
+            }
+            final PlayerVisualState state = snapshot.get(playerId);
+            if (state == null || !world.getUID().equals(state.worldId)) {
+                continue;
+            }
+            final int[] ownedIds = toIntArray(state.spawnedByEntityId.keySet());
+            state.spawnedByAetheryte.clear();
+            state.spawnedByEntityId.clear();
+            state.pendingRecoveries.clear();
+            sendDestroyPacket(player, state, ownedIds);
         }
     }
 
-    /**
-     * Flattens all currently allocated client-side entity IDs into a single primitive array.
-     */
-    private int[] collectAllEntityIds() {
-        final List<ClientEntitySet> snapshot = new ArrayList<>(entitiesByAetheryte.values());
-        final int[] ids = new int[snapshot.size() * 3];
+    private PlayerVisualState getOrResetPlayerState(final UUID playerId, final UUID worldId) {
+        final PlayerVisualState state = visualStateByPlayer.computeIfAbsent(
+                playerId,
+                ignored -> new PlayerVisualState(worldId)
+        );
+        if (!worldId.equals(state.worldId)) {
+            synchronized (state) {
+                if (!worldId.equals(state.worldId)) {
+                    state.spawnedByAetheryte.clear();
+                    state.spawnedByEntityId.clear();
+                    state.pendingSelfDestroys.clear();
+                    state.pendingRecoveries.clear();
+                    state.worldId = worldId;
+                }
+            }
+        }
+        return state;
+    }
+
+    private static int[] detachOwnedEntityIds(final PlayerVisualState state, final ClientEntitySet set) {
+        int count = 0;
+        final boolean bodyOwned = state.spawnedByEntityId.remove(set.bodyDisplayId(), set);
+        if (bodyOwned) {
+            count++;
+        }
+        final boolean textOwned = state.spawnedByEntityId.remove(set.textDisplayId(), set);
+        if (textOwned) {
+            count++;
+        }
+        final boolean interactionOwned = state.spawnedByEntityId.remove(set.interactionId(), set);
+        if (interactionOwned) {
+            count++;
+        }
+        if (count == 0) {
+            return EMPTY_INT_ARRAY;
+        }
+        final int[] ids = new int[count];
         int idx = 0;
-        for (final ClientEntitySet set : snapshot) {
+        if (bodyOwned) {
             ids[idx++] = set.bodyDisplayId();
+        }
+        if (textOwned) {
             ids[idx++] = set.textDisplayId();
-            ids[idx++] = set.interactionId();
+        }
+        if (interactionOwned) {
+            ids[idx] = set.interactionId();
         }
         return ids;
+    }
+
+    private static int[] toIntArray(final Collection<Integer> ids) {
+        if (ids.isEmpty()) {
+            return EMPTY_INT_ARRAY;
+        }
+        final List<Integer> copy = new ArrayList<>(ids);
+        final int[] result = new int[copy.size()];
+        for (int i = 0; i < copy.size(); i++) {
+            result[i] = copy.get(i);
+        }
+        return result;
+    }
+
+    private void sendDestroyPacket(final Player player, final PlayerVisualState state, final int[] ids) {
+        if (ids.length == 0) {
+            return;
+        }
+        for (final int id : ids) {
+            state.pendingSelfDestroys.computeIfAbsent(id, ignored -> new AtomicInteger()).incrementAndGet();
+        }
+        boolean sent = false;
+        try {
+            sent = packetSender.send(player, new WrapperPlayServerDestroyEntities(ids));
+        } finally {
+            if (!sent) {
+                for (final int id : ids) {
+                    consumeSelfDestroy(state, id);
+                }
+            }
+        }
+    }
+
+    private static boolean consumeSelfDestroy(final PlayerVisualState state, final int entityId) {
+        final AtomicInteger counter = state.pendingSelfDestroys.get(entityId);
+        if (counter == null) {
+            return false;
+        }
+        while (true) {
+            final int current = counter.get();
+            if (current <= 0) {
+                state.pendingSelfDestroys.remove(entityId, counter);
+                return false;
+            }
+            if (counter.compareAndSet(current, current - 1)) {
+                if (current == 1) {
+                    state.pendingSelfDestroys.remove(entityId, counter);
+                }
+                return true;
+            }
+        }
     }
 
     /**
@@ -396,11 +1174,15 @@ public final class PacketEventsHologramService implements HologramService {
                 if (parsed != null) {
                     return parsed.getGlobalId();
                 }
-            } catch (final Exception ignored) {
+            } catch (final Throwable ignored) {
                 // Fall through to default Lodestone state
             }
-            Bukkit.getLogger().warning("Invalid model.block '" + raw + "'; falling back to minecraft:lodestone");
-            return WrappedBlockState.getDefaultState(StateTypes.LODESTONE).getGlobalId();
+            logger.warn("Invalid model.block '{}'; falling back to minecraft:lodestone", raw);
+            try {
+                return WrappedBlockState.getDefaultState(StateTypes.LODESTONE).getGlobalId();
+            } catch (final Throwable ignored) {
+                return 0;
+            }
         });
     }
 
@@ -428,10 +1210,13 @@ public final class PacketEventsHologramService implements HologramService {
     }
 
     /**
-     * Derives a deterministic child UUID from a parent Aetheryte UUID and a component role suffix.
+     * Derives a deterministic child UUID from a parent Aetheryte UUID, component role suffix, and recovery generation.
      */
-    private static UUID deriveChildUuid(final UUID baseId, final String suffix) {
-        return UUID.nameUUIDFromBytes((baseId.toString() + ":" + suffix).getBytes(StandardCharsets.UTF_8));
+    private static UUID deriveChildUuid(final UUID baseId, final String suffix, final int generation) {
+        final String seed = generation == 0
+                ? baseId.toString() + ":" + suffix
+                : baseId.toString() + ":" + suffix + ":" + generation;
+        return UUID.nameUUIDFromBytes(seed.getBytes(StandardCharsets.UTF_8));
     }
 
     /**
@@ -452,8 +1237,36 @@ public final class PacketEventsHologramService implements HologramService {
      * Sends the spawn and metadata packets for `BLOCK_DISPLAY`, `TEXT_DISPLAY`, and `INTERACTION`
      * to the given player (#40).
      */
-    private void sendSpawnPackets(final PacketEventsAPI<?> api, final Player player, final Aetheryte aetheryte) {
-        final ClientEntitySet set = getOrCreateEntitySet(aetheryte.id());
+    private void sendSpawnPackets(final Player player, final Aetheryte aetheryte) {
+        final UUID playerId = player.getUniqueId();
+        final World world = player.getWorld();
+        if (playerId == null || world == null || !world.getUID().equals(aetheryte.worldId())) {
+            return;
+        }
+        latestAetheryteById.put(aetheryte.id(), aetheryte);
+        final ClientEntitySet set = getOrCreateEntitySet(aetheryte, world);
+        final PlayerVisualState state = getOrResetPlayerState(playerId, world.getUID());
+
+        final ClientEntitySet previousSet = state.spawnedByAetheryte.get(aetheryte.id());
+        if (previousSet != null && !previousSet.equals(set)) {
+            final int[] staleIds = detachOwnedEntityIds(state, previousSet);
+            state.spawnedByAetheryte.remove(aetheryte.id(), previousSet);
+            state.pendingRecoveries.remove(previousSet);
+            sendDestroyPacket(player, state, staleIds);
+        } else if (previousSet != null && previousSet.equals(set) && !shouldSendBodyDisplay(aetheryte.id())) {
+            if (state.spawnedByEntityId.remove(set.bodyDisplayId(), set)) {
+                sendDestroyPacket(player, state, new int[]{set.bodyDisplayId()});
+            }
+        }
+
+        final boolean includeBody = shouldSendBodyDisplay(aetheryte.id());
+        state.spawnedByAetheryte.put(aetheryte.id(), set);
+        if (includeBody) {
+            state.spawnedByEntityId.put(set.bodyDisplayId(), set);
+        }
+        state.spawnedByEntityId.put(set.textDisplayId(), set);
+        state.spawnedByEntityId.put(set.interactionId(), set);
+
         final AetheryteVariation variation = variationRegistry.getOrDefault(aetheryte.variation());
         final ModelSection model = variation.model();
         final HitboxSection hitbox = variation.hitbox();
@@ -462,26 +1275,30 @@ public final class PacketEventsHologramService implements HologramService {
         final Vector3f scale = toVector3f(model.scale(), 1.0f);
 
         // 1. Visual Aetheryte body: BLOCK_DISPLAY
-        final Vector3d bodyPosition = new Vector3d(aetheryte.blockX(), aetheryte.blockY(), aetheryte.blockZ());
-        final int blockStateId = resolveBlockStateGlobalId(model.block());
-        final List<EntityData<?>> bodyMeta = List.of(
-                new EntityData<>(DISPLAY_TRANSLATION_INDEX, EntityDataTypes.VECTOR3F, translation),
-                new EntityData<>(DISPLAY_SCALE_INDEX, EntityDataTypes.VECTOR3F, scale),
-                new EntityData<>(DISPLAY_VIEW_RANGE_INDEX, EntityDataTypes.FLOAT, viewRangeMultiplier),
-                new EntityData<>(BLOCK_DISPLAY_STATE_INDEX, EntityDataTypes.BLOCK_STATE, blockStateId)
-        );
+        if (includeBody) {
+            final Vector3d bodyPosition = new Vector3d(aetheryte.blockX(), aetheryte.blockY(), aetheryte.blockZ());
+            final int blockStateId = resolveBlockStateGlobalId(model.block());
+            final List<EntityData<?>> bodyMeta = List.of(
+                    new EntityData<>(DISPLAY_TRANSLATION_INDEX, EntityDataTypes.VECTOR3F, translation),
+                    new EntityData<>(DISPLAY_SCALE_INDEX, EntityDataTypes.VECTOR3F, scale),
+                    new EntityData<>(DISPLAY_VIEW_RANGE_INDEX, EntityDataTypes.FLOAT, viewRangeMultiplier),
+                    new EntityData<>(BLOCK_DISPLAY_STATE_INDEX, EntityDataTypes.BLOCK_STATE, blockStateId)
+            );
 
-        final WrapperPlayServerSpawnEntity bodySpawn = new WrapperPlayServerSpawnEntity(
-                set.bodyDisplayId(),
-                Optional.of(set.bodyUuid()),
-                EntityTypes.BLOCK_DISPLAY,
-                bodyPosition,
-                0.0f,
-                0.0f,
-                0.0f,
-                0,
-                Optional.empty()
-        );
+            final WrapperPlayServerSpawnEntity bodySpawn = new WrapperPlayServerSpawnEntity(
+                    set.bodyDisplayId(),
+                    Optional.of(set.bodyUuid()),
+                    EntityTypes.BLOCK_DISPLAY,
+                    bodyPosition,
+                    0.0f,
+                    0.0f,
+                    0.0f,
+                    0,
+                    Optional.empty()
+            );
+            packetSender.send(player, bodySpawn);
+            packetSender.send(player, new WrapperPlayServerEntityMetadata(set.bodyDisplayId(), bodyMeta));
+        }
 
         // 2. TEXT_DISPLAY (floating name hologram above the Aetheryte)
         final Vector3d textPosition = new Vector3d(
@@ -507,6 +1324,8 @@ public final class PacketEventsHologramService implements HologramService {
                 new EntityData<>(TEXT_DISPLAY_TEXT_INDEX, EntityDataTypes.ADV_COMPONENT, title),
                 new EntityData<>(TEXT_DISPLAY_STYLE_FLAGS_INDEX, EntityDataTypes.BYTE, STYLE_FLAG_SHADOW)
         );
+        packetSender.send(player, textSpawn);
+        packetSender.send(player, new WrapperPlayServerEntityMetadata(set.textDisplayId(), textMeta));
 
         // 3. INTERACTION (client-side hitbox with variation-configured width and height) (#40)
         final Vector3d interactionPosition = new Vector3d(
@@ -532,17 +1351,8 @@ public final class PacketEventsHologramService implements HologramService {
                 new EntityData<>(INTERACTION_HEIGHT_INDEX, EntityDataTypes.FLOAT, validHeight),
                 new EntityData<>(INTERACTION_RESPONSIVE_INDEX, EntityDataTypes.BOOLEAN, Boolean.TRUE)
         );
-
-        if (shouldSendBodyDisplay(aetheryte.id())) {
-            api.getPlayerManager().sendPacket(player, bodySpawn);
-            api.getPlayerManager().sendPacket(player, new WrapperPlayServerEntityMetadata(set.bodyDisplayId(), bodyMeta));
-        }
-
-        api.getPlayerManager().sendPacket(player, textSpawn);
-        api.getPlayerManager().sendPacket(player, new WrapperPlayServerEntityMetadata(set.textDisplayId(), textMeta));
-
-        api.getPlayerManager().sendPacket(player, interactionSpawn);
-        api.getPlayerManager().sendPacket(player, new WrapperPlayServerEntityMetadata(set.interactionId(), interactionMeta));
+        packetSender.send(player, interactionSpawn);
+        packetSender.send(player, new WrapperPlayServerEntityMetadata(set.interactionId(), interactionMeta));
     }
 
     /**

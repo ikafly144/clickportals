@@ -18,19 +18,188 @@
 package net.sabafly.clickportals.visual;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
+import com.github.retrooper.packetevents.PacketEvents;
+import com.github.retrooper.packetevents.PacketEventsAPI;
+import com.github.retrooper.packetevents.event.EventManager;
+import com.github.retrooper.packetevents.event.PacketListenerCommon;
+import com.github.retrooper.packetevents.event.PacketListenerPriority;
+import com.github.retrooper.packetevents.manager.server.ServerManager;
+import com.github.retrooper.packetevents.manager.server.ServerVersion;
+import com.github.retrooper.packetevents.protocol.player.InteractionHand;
+import com.github.retrooper.packetevents.settings.PacketEventsSettings;
+import com.github.retrooper.packetevents.util.LogManager;
+import com.github.retrooper.packetevents.wrapper.PacketWrapper;
+import com.github.retrooper.packetevents.wrapper.play.client.WrapperPlayClientInteractEntity.InteractAction;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerDestroyEntities;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSpawnEntity;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Queue;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Predicate;
 import net.sabafly.clickportals.aetheryte.Aetheryte;
 import net.sabafly.clickportals.message.Messages;
 import net.sabafly.clickportals.variation.VariationRegistry;
+import org.bukkit.World;
 import org.bukkit.entity.Player;
+import org.jspecify.annotations.Nullable;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.slf4j.LoggerFactory;
 
 class PacketEventsHologramServiceTest {
 
+    private record SentPacket(Player player, PacketWrapper<?> wrapper) {}
+
+    private @Nullable PacketEventsAPI<?> previousApi;
+    private EventManager mockEventManager;
+
+    @BeforeEach
+    void setUpPacketEventsMock() {
+        previousApi = PacketEvents.getAPI();
+        final PacketEventsAPI<?> mockApi = mock(PacketEventsAPI.class);
+        final ServerManager mockServerManager = mock(ServerManager.class);
+        mockEventManager = mock(EventManager.class);
+        when(mockServerManager.getVersion()).thenReturn(ServerVersion.getLatest());
+        when(mockApi.getSettings()).thenReturn(new PacketEventsSettings());
+        when(mockApi.getServerManager()).thenReturn(mockServerManager);
+        when(mockApi.getEventManager()).thenReturn(mockEventManager);
+        when(mockApi.getLogManager()).thenReturn(mock(LogManager.class));
+        PacketEvents.setAPI(mockApi);
+    }
+
+    @AfterEach
+    void tearDownPacketEventsMock() {
+        PacketEvents.setAPI(previousApi);
+    }
+
+    private static World mockWorld(final UUID worldId, final String name) {
+        final World world = mock(World.class);
+        when(world.getUID()).thenReturn(worldId);
+        when(world.getName()).thenReturn(name);
+        return world;
+    }
+
+    private static Player mockPlayer(final UUID playerId, final World world) {
+        final Player player = mock(Player.class);
+        when(player.getUniqueId()).thenReturn(playerId);
+        when(player.getWorld()).thenReturn(world);
+        when(player.isOnline()).thenReturn(true);
+        when(player.locale()).thenReturn(Locale.ENGLISH);
+        return player;
+    }
+
+    private static Aetheryte createAetheryte(final UUID id, final String name, final World world, final int x) {
+        return new Aetheryte(
+                id,
+                name,
+                world.getUID(),
+                world.getName(),
+                x,
+                64,
+                20,
+                UUID.randomUUID(),
+                1000L,
+                "default"
+        );
+    }
+
+    private static List<WrapperPlayServerSpawnEntity> spawnsFor(
+            final List<SentPacket> packets,
+            final Player player
+    ) {
+        final List<WrapperPlayServerSpawnEntity> result = new ArrayList<>();
+        for (final SentPacket packet : packets) {
+            if (packet.player().equals(player) && packet.wrapper() instanceof WrapperPlayServerSpawnEntity spawn) {
+                result.add(spawn);
+            }
+        }
+        return result;
+    }
+
+    private static List<WrapperPlayServerDestroyEntities> destroysFor(
+            final List<SentPacket> packets,
+            final Player player
+    ) {
+        final List<WrapperPlayServerDestroyEntities> result = new ArrayList<>();
+        for (final SentPacket packet : packets) {
+            if (packet.player().equals(player) && packet.wrapper() instanceof WrapperPlayServerDestroyEntities destroy) {
+                result.add(destroy);
+            }
+        }
+        return result;
+    }
+
+    private static List<Integer> destroyedIdsFor(final List<SentPacket> packets, final Player player) {
+        final List<Integer> ids = new ArrayList<>();
+        for (final WrapperPlayServerDestroyEntities destroy : destroysFor(packets, player)) {
+            for (final int id : destroy.getEntityIds()) {
+                ids.add(id);
+            }
+        }
+        return ids;
+    }
+
+    private static final class TestHarness {
+        final List<SentPacket> sentPackets = new ArrayList<>();
+        final List<Player> onlinePlayers = new ArrayList<>();
+        final AtomicLong clock = new AtomicLong(1_000L);
+        final Queue<Runnable> queuedTasks = new ArrayDeque<>();
+        final PacketEventsHologramService service;
+
+        TestHarness(
+                final PacketEventsHologramService.EntityIdAllocator allocator,
+                final Predicate<UUID> externalModelPredicate,
+                final boolean deferPlayerTasks
+        ) {
+            this.service = new PacketEventsHologramService(
+                    48.0,
+                    VariationRegistry.defaults(),
+                    Messages.defaults(),
+                    externalModelPredicate,
+                    LoggerFactory.getLogger(PacketEventsHologramServiceTest.class),
+                    allocator,
+                    (player, wrapper) -> {
+                        sentPackets.add(new SentPacket(player, wrapper));
+                        return true;
+                    },
+                    () -> List.copyOf(onlinePlayers),
+                    deferPlayerTasks
+                            ? (player, task) -> queuedTasks.add(task)
+                            : (player, task) -> task.run(),
+                    clock::get,
+                    () -> true,
+                    false
+            );
+        }
+
+        void runQueuedTasks() {
+            while (!queuedTasks.isEmpty()) {
+                final Runnable next = queuedTasks.poll();
+                if (next != null) {
+                    next.run();
+                }
+            }
+        }
+    }
+
     @Test
     void serviceConstructsWithExternalModelPredicateAndHandlesLifecycleSafely() {
+        PacketEvents.setAPI(null);
         final UUID targetId = UUID.randomUUID();
 
         final PacketEventsHologramService service = new PacketEventsHologramService(
@@ -56,7 +225,7 @@ class PacketEventsHologramServiceTest {
         // Safe in test environment without PacketEvents runtime
         service.showAetheryte(aetheryte);
         service.hideAetheryte(targetId);
-        service.refreshPlayer(org.mockito.Mockito.mock(Player.class), List.of(aetheryte));
+        service.refreshPlayer(mock(Player.class), List.of(aetheryte));
         service.removePlayer(UUID.randomUUID());
         service.destroyAll();
 
@@ -83,9 +252,432 @@ class PacketEventsHologramServiceTest {
 
     @Test
     void sendPlacementCooldownIsSafeInTestEnvironment() {
-        final Player player = org.mockito.Mockito.mock(Player.class);
+        PacketEvents.setAPI(null);
+        final Player player = mock(Player.class);
         // Does not throw even when PacketEvents API is not initialized
         PacketEventsHologramService.sendPlacementCooldown(player, 60);
         PacketEventsHologramService.sendPlacementCooldown(player, -1);
+    }
+
+    @Test
+    void usesInjectedWorldScopedAllocatorAndFallbackProducesPositiveUniqueIds() {
+        final World world = mockWorld(UUID.randomUUID(), "world");
+        final Player player = mockPlayer(UUID.randomUUID(), world);
+        final AtomicInteger counter = new AtomicInteger(100);
+        final TestHarness harness = new TestHarness(w -> counter.getAndIncrement(), id -> false, false);
+        harness.onlinePlayers.add(player);
+
+        final Aetheryte aetheryte = createAetheryte(UUID.randomUUID(), "Alpha", world, 10);
+        harness.service.showAetheryte(aetheryte);
+
+        final List<WrapperPlayServerSpawnEntity> spawns = spawnsFor(harness.sentPackets, player);
+        assertThat(spawns).hasSize(3);
+        assertThat(spawns).extracting(WrapperPlayServerSpawnEntity::getEntityId)
+                .containsExactly(100, 101, 102);
+
+        // Default allocator falls back cleanly without a Bukkit server and yields positive unique IDs
+        final PacketEventsHologramService.EntityIdAllocator defaultAllocator =
+                PacketEventsHologramService.createDefaultEntityIdAllocator();
+        final Set<Integer> fallbackIds = new HashSet<>();
+        for (int i = 0; i < 10; i++) {
+            final int next = defaultAllocator.nextEntityId(world);
+            assertThat(next).isPositive();
+            fallbackIds.add(next);
+        }
+        assertThat(fallbackIds).hasSize(10);
+
+        // Fallback counter wraps cleanly back to a positive ID at Integer.MAX_VALUE
+        final AtomicInteger wrapCounter = new AtomicInteger(Integer.MAX_VALUE);
+        assertThat(PacketEventsHologramService.nextFallbackEntityId(wrapCounter)).isEqualTo(Integer.MAX_VALUE);
+        assertThat(PacketEventsHologramService.nextFallbackEntityId(wrapCounter)).isPositive();
+    }
+
+    @Test
+    void overlappingEntityIdsAcrossWorldsAreIsolatedForInteractHideRefreshAndDestroyAll() {
+        final World worldA = mockWorld(UUID.randomUUID(), "world");
+        final World worldB = mockWorld(UUID.randomUUID(), "world_nether");
+        final Player playerA = mockPlayer(UUID.randomUUID(), worldA);
+        final Player playerB = mockPlayer(UUID.randomUUID(), worldB);
+
+        final Map<UUID, AtomicInteger> perWorldCounters = new HashMap<>();
+        perWorldCounters.put(worldA.getUID(), new AtomicInteger(1));
+        perWorldCounters.put(worldB.getUID(), new AtomicInteger(1));
+
+        final TestHarness harness = new TestHarness(
+                w -> perWorldCounters.computeIfAbsent(w.getUID(), ignored -> new AtomicInteger(1)).getAndIncrement(),
+                id -> false,
+                false
+        );
+        harness.onlinePlayers.add(playerA);
+        harness.onlinePlayers.add(playerB);
+
+        final Aetheryte aetheryteA = createAetheryte(UUID.randomUUID(), "OverworldHub", worldA, 10);
+        final Aetheryte aetheryteB = createAetheryte(UUID.randomUUID(), "NetherHub", worldB, 20);
+
+        final List<String> clicked = new ArrayList<>();
+        harness.service.setInteractionHandler((p, id) -> clicked.add(p.getUniqueId() + ":" + id));
+
+        harness.service.showAetheryte(aetheryteA);
+        harness.service.showAetheryte(aetheryteB);
+
+        // Both worlds got identical entity IDs (1, 2, 3) and both resolve cleanly per world
+        assertThat(harness.service.resolveInteractionTarget(worldA.getUID(), 3)).contains(aetheryteA.id());
+        assertThat(harness.service.resolveInteractionTarget(worldB.getUID(), 3)).contains(aetheryteB.id());
+
+        assertThat(harness.service.handleIncomingInteract(
+                playerA.getUniqueId(), playerA, 3, InteractAction.INTERACT_AT, InteractionHand.MAIN_HAND)).isTrue();
+        assertThat(harness.service.handleIncomingInteract(
+                playerB.getUniqueId(), playerB, 3, InteractAction.INTERACT_AT, InteractionHand.MAIN_HAND)).isTrue();
+        assertThat(clicked).containsExactly(
+                playerA.getUniqueId() + ":" + aetheryteA.id(),
+                playerB.getUniqueId() + ":" + aetheryteB.id()
+        );
+
+        // Hiding worldA Aetheryte must ONLY destroy for playerA and never send DESTROY_ENTITIES to playerB
+        harness.sentPackets.clear();
+        harness.service.hideAetheryte(aetheryteA.id());
+        assertThat(destroyedIdsFor(harness.sentPackets, playerA)).containsExactlyInAnyOrder(1, 2, 3);
+        assertThat(destroyedIdsFor(harness.sentPackets, playerB)).isEmpty();
+        assertThat(harness.service.resolveInteractionTarget(worldB.getUID(), 3)).contains(aetheryteB.id());
+
+        // Moving playerA from worldA to worldB must NOT send old-world DESTROY_ENTITIES
+        harness.service.showAetheryte(aetheryteA);
+        harness.sentPackets.clear();
+        when(playerA.getWorld()).thenReturn(worldB);
+        harness.service.refreshPlayer(playerA, List.of(aetheryteB));
+        assertThat(destroysFor(harness.sentPackets, playerA)).isEmpty();
+        assertThat(spawnsFor(harness.sentPackets, playerA))
+                .extracting(WrapperPlayServerSpawnEntity::getEntityId)
+                .containsExactly(1, 2, 3);
+
+        // Same-world refresh destroys ONLY that player's spawned IDs in that world
+        final World worldC = mockWorld(UUID.randomUUID(), "world_the_end");
+        perWorldCounters.put(worldC.getUID(), new AtomicInteger(700));
+        final Aetheryte aetheryteC = createAetheryte(UUID.randomUUID(), "EndHub", worldC, 30);
+        final Player playerC = mockPlayer(UUID.randomUUID(), worldC);
+        harness.onlinePlayers.add(playerC);
+        harness.service.showAetheryte(aetheryteC);
+
+        harness.sentPackets.clear();
+        harness.service.refreshPlayer(playerA, List.of(aetheryteB));
+        assertThat(destroyedIdsFor(harness.sentPackets, playerA)).containsExactlyInAnyOrder(1, 2, 3);
+        assertThat(destroyedIdsFor(harness.sentPackets, playerA)).doesNotContain(700, 701, 702);
+
+        // destroyAll destroys each player's own active world entities only
+        harness.sentPackets.clear();
+        harness.service.destroyAll();
+        assertThat(destroyedIdsFor(harness.sentPackets, playerA)).containsExactlyInAnyOrder(1, 2, 3);
+        assertThat(destroyedIdsFor(harness.sentPackets, playerB)).containsExactlyInAnyOrder(1, 2, 3);
+        assertThat(destroyedIdsFor(harness.sentPackets, playerC)).containsExactlyInAnyOrder(700, 701, 702);
+    }
+
+    @Test
+    void unloadWorldClearsCachedIdsSoReloadAllocatesFreshIds() {
+        final World world = mockWorld(UUID.randomUUID(), "world");
+        final Player player = mockPlayer(UUID.randomUUID(), world);
+        final AtomicInteger counter = new AtomicInteger(50);
+        final TestHarness harness = new TestHarness(w -> counter.getAndIncrement(), id -> false, false);
+        harness.onlinePlayers.add(player);
+
+        final Aetheryte aetheryte = createAetheryte(UUID.randomUUID(), "Hub", world, 10);
+        harness.service.showAetheryteToPlayer(player, aetheryte);
+        assertThat(spawnsFor(harness.sentPackets, player))
+                .extracting(WrapperPlayServerSpawnEntity::getEntityId)
+                .containsExactly(50, 51, 52);
+
+        harness.service.unloadWorld(world.getUID());
+        assertThat(harness.service.resolveInteractionTarget(world.getUID(), 52)).isEmpty();
+
+        harness.sentPackets.clear();
+        harness.service.showAetheryteToPlayer(player, aetheryte);
+        assertThat(spawnsFor(harness.sentPackets, player))
+                .extracting(WrapperPlayServerSpawnEntity::getEntityId)
+                .containsExactly(53, 54, 55);
+    }
+
+    @Test
+    void externalSpawnCollisionDetachesImmediatelyDestroysOnlySiblingsAndRespawnsWithFreshIdsAndUuids() {
+        final World world = mockWorld(UUID.randomUUID(), "world");
+        final Player player = mockPlayer(UUID.randomUUID(), world);
+        final AtomicInteger counter = new AtomicInteger(10);
+        final TestHarness harness = new TestHarness(w -> counter.getAndIncrement(), id -> false, true);
+        harness.onlinePlayers.add(player);
+
+        final Aetheryte aetheryte = createAetheryte(UUID.randomUUID(), "Hub", world, 10);
+        harness.service.showAetheryte(aetheryte);
+
+        final List<WrapperPlayServerSpawnEntity> initialSpawns = spawnsFor(harness.sentPackets, player);
+        assertThat(initialSpawns).hasSize(3);
+        final int oldBodyId = initialSpawns.get(0).getEntityId();
+        final int oldTextId = initialSpawns.get(1).getEntityId();
+        final int oldInteractionId = initialSpawns.get(2).getEntityId();
+        final Set<UUID> initialUuids = Set.of(
+                initialSpawns.get(0).getUUID().orElseThrow(),
+                initialSpawns.get(1).getUUID().orElseThrow(),
+                initialSpawns.get(2).getUUID().orElseThrow()
+        );
+
+        // Own SPAWN_ENTITY packet with matching child UUID must NOT trigger recovery
+        harness.service.handleOutgoingSpawnEntity(
+                player.getUniqueId(), player, oldInteractionId, initialSpawns.get(2).getUUID(), false);
+        assertThat(harness.queuedTasks).isEmpty();
+
+        // External plugin spawns an entity on oldInteractionId with a different UUID
+        harness.sentPackets.clear();
+        harness.service.handleOutgoingSpawnEntity(
+                player.getUniqueId(), player, oldInteractionId, Optional.of(UUID.randomUUID()), false);
+
+        // Even BEFORE recovery executes, ClickPortals no longer intercepts clicks on the colliding ID
+        final List<UUID> clickedTargets = new ArrayList<>();
+        harness.service.setInteractionHandler((p, id) -> clickedTargets.add(id));
+        assertThat(harness.service.handleIncomingInteract(
+                player.getUniqueId(), player, oldInteractionId, InteractAction.INTERACT_AT, InteractionHand.MAIN_HAND))
+                .isFalse();
+        assertThat(harness.queuedTasks).hasSize(1);
+
+        // Coalescing: a second collision on the same set before recovery runs queues no duplicate task
+        harness.service.handleOutgoingSpawnEntity(
+                player.getUniqueId(), player, oldTextId, Optional.of(UUID.randomUUID()), false);
+        assertThat(harness.queuedTasks).hasSize(1);
+
+        // Run recovery: must destroy ONLY surviving non-colliding sibling (oldBodyId) and respawn fresh set
+        harness.runQueuedTasks();
+        assertThat(destroyedIdsFor(harness.sentPackets, player)).containsExactly(oldBodyId);
+        assertThat(destroyedIdsFor(harness.sentPackets, player)).doesNotContain(oldInteractionId, oldTextId);
+
+        final List<WrapperPlayServerSpawnEntity> respawned = spawnsFor(harness.sentPackets, player);
+        assertThat(respawned).hasSize(3);
+        assertThat(respawned).extracting(WrapperPlayServerSpawnEntity::getEntityId)
+                .containsExactly(13, 14, 15);
+        for (final WrapperPlayServerSpawnEntity spawn : respawned) {
+            assertThat(initialUuids).doesNotContain(spawn.getUUID().orElseThrow());
+        }
+
+        // Clicking new interaction ID triggers ClickPortals; clicking old colliding ID does not
+        harness.clock.addAndGet(200L);
+        assertThat(harness.service.handleIncomingInteract(
+                player.getUniqueId(), player, 15, InteractAction.INTERACT_AT, InteractionHand.MAIN_HAND)).isTrue();
+        assertThat(clickedTargets).containsExactly(aetheryte.id());
+        assertThat(harness.service.handleIncomingInteract(
+                player.getUniqueId(), player, oldInteractionId, InteractAction.INTERACT_AT, InteractionHand.MAIN_HAND))
+                .isFalse();
+    }
+
+    @Test
+    void multiPlayerSharedRecoveryAndSinglePlayerCollisionIsolation() {
+        final World world = mockWorld(UUID.randomUUID(), "world");
+        final Player player1 = mockPlayer(UUID.randomUUID(), world);
+        final Player player2 = mockPlayer(UUID.randomUUID(), world);
+        final AtomicInteger counter = new AtomicInteger(100);
+        final TestHarness harness = new TestHarness(w -> counter.getAndIncrement(), id -> false, true);
+        harness.onlinePlayers.add(player1);
+        harness.onlinePlayers.add(player2);
+
+        final Aetheryte aetheryte = createAetheryte(UUID.randomUUID(), "Hub", world, 10);
+        harness.service.showAetheryte(aetheryte);
+
+        final List<UUID> clicks = new ArrayList<>();
+        harness.service.setInteractionHandler((p, id) -> clicks.add(p.getUniqueId()));
+
+        // External collision only on player1; player2 was NOT sent the colliding packet
+        harness.sentPackets.clear();
+        harness.service.handleOutgoingSpawnEntity(
+                player1.getUniqueId(), player1, 102, Optional.of(UUID.randomUUID()), false);
+        harness.runQueuedTasks();
+
+        // Player1 moved to 103..105; Player2 stays untouched on 100..102 and can still click 102
+        assertThat(spawnsFor(harness.sentPackets, player1))
+                .extracting(WrapperPlayServerSpawnEntity::getEntityId)
+                .containsExactly(103, 104, 105);
+        assertThat(spawnsFor(harness.sentPackets, player2)).isEmpty();
+        assertThat(harness.service.handleIncomingInteract(
+                player2.getUniqueId(), player2, 102, InteractAction.INTERACT_AT, InteractionHand.MAIN_HAND)).isTrue();
+        assertThat(clicks).containsExactly(player2.getUniqueId());
+
+        // Now player2 also collides on 102 -> player2 adopts the ALREADY allocated 103..105 without wasting IDs
+        harness.sentPackets.clear();
+        harness.service.handleOutgoingSpawnEntity(
+                player2.getUniqueId(), player2, 102, Optional.of(UUID.randomUUID()), false);
+        harness.runQueuedTasks();
+        assertThat(spawnsFor(harness.sentPackets, player2))
+                .extracting(WrapperPlayServerSpawnEntity::getEntityId)
+                .containsExactly(103, 104, 105);
+        assertThat(counter.get()).isEqualTo(106);
+
+        // Two players colliding simultaneously share one newly allocated ClientEntitySet
+        harness.sentPackets.clear();
+        harness.service.handleOutgoingSpawnEntity(
+                player1.getUniqueId(), player1, 105, Optional.of(UUID.randomUUID()), false);
+        harness.service.handleOutgoingSpawnEntity(
+                player2.getUniqueId(), player2, 105, Optional.of(UUID.randomUUID()), false);
+        harness.runQueuedTasks();
+        assertThat(spawnsFor(harness.sentPackets, player1))
+                .extracting(WrapperPlayServerSpawnEntity::getEntityId)
+                .containsExactly(106, 107, 108);
+        assertThat(spawnsFor(harness.sentPackets, player2))
+                .extracting(WrapperPlayServerSpawnEntity::getEntityId)
+                .containsExactly(106, 107, 108);
+        assertThat(counter.get()).isEqualTo(109);
+    }
+
+    @Test
+    void externalDestroyCollisionRecoversWhileSelfAndCancelledDestroysAreIgnored() {
+        final World world = mockWorld(UUID.randomUUID(), "world");
+        final Player player = mockPlayer(UUID.randomUUID(), world);
+        final AtomicInteger counter = new AtomicInteger(200);
+        final TestHarness harness = new TestHarness(w -> counter.getAndIncrement(), id -> false, false);
+        harness.onlinePlayers.add(player);
+
+        final Aetheryte aetheryte = createAetheryte(UUID.randomUUID(), "Hub", world, 10);
+        harness.service.showAetheryte(aetheryte);
+
+        // Simulate PacketEvents onPacketSend observing ClickPortals' own DESTROY_ENTITIES from refreshPlayer
+        harness.sentPackets.clear();
+        harness.service.refreshPlayer(player, List.of(aetheryte));
+        final List<WrapperPlayServerDestroyEntities> refreshDestroys = destroysFor(harness.sentPackets, player);
+        assertThat(refreshDestroys).hasSize(1);
+        harness.sentPackets.clear();
+        // Even though refreshPlayer immediately respawned IDs 200, 201, 202, feeding back own destroy does not recover
+        harness.service.handleOutgoingDestroyEntities(
+                player.getUniqueId(), player, refreshDestroys.getFirst().getEntityIds(), false);
+        assertThat(harness.sentPackets).isEmpty();
+
+        // Cancelled external DESTROY_ENTITIES must NOT trigger recovery
+        harness.service.handleOutgoingDestroyEntities(player.getUniqueId(), player, new int[]{202}, true);
+        assertThat(harness.sentPackets).isEmpty();
+
+        // Cancelled external SPAWN_ENTITY must NOT trigger recovery
+        harness.service.handleOutgoingSpawnEntity(
+                player.getUniqueId(), player, 202, Optional.of(UUID.randomUUID()), true);
+        assertThat(harness.sentPackets).isEmpty();
+
+        // Real uncancelled external DESTROY_ENTITIES containing 202 destroys 200, 201 and respawns 203..205
+        harness.service.handleOutgoingDestroyEntities(player.getUniqueId(), player, new int[]{202, 99999}, false);
+        assertThat(destroyedIdsFor(harness.sentPackets, player)).containsExactlyInAnyOrder(200, 201);
+        assertThat(spawnsFor(harness.sentPackets, player))
+                .extracting(WrapperPlayServerSpawnEntity::getEntityId)
+                .containsExactly(203, 204, 205);
+
+        // hideAetheryte / hideAetheryteFromPlayer own DESTROY_ENTITIES do not trigger recovery
+        harness.sentPackets.clear();
+        harness.service.hideAetheryteFromPlayer(player, aetheryte);
+        final List<WrapperPlayServerDestroyEntities> hideDestroys = destroysFor(harness.sentPackets, player);
+        assertThat(hideDestroys).hasSize(1);
+        harness.sentPackets.clear();
+        harness.service.handleOutgoingDestroyEntities(
+                player.getUniqueId(), player, hideDestroys.getFirst().getEntityIds(), false);
+        assertThat(harness.sentPackets).isEmpty();
+    }
+
+    @Test
+    void recoveryRateLimitingPreventsRunawayRespawnLoopAndRecoversAfterWindow() {
+        final World world = mockWorld(UUID.randomUUID(), "world");
+        final Player player = mockPlayer(UUID.randomUUID(), world);
+        final AtomicInteger counter = new AtomicInteger(300);
+        final TestHarness harness = new TestHarness(w -> counter.getAndIncrement(), id -> false, false);
+        harness.onlinePlayers.add(player);
+
+        final Aetheryte aetheryte = createAetheryte(UUID.randomUUID(), "Hub", world, 10);
+        harness.service.showAetheryte(aetheryte);
+
+        // Trigger MAX_RECOVERIES_PER_WINDOW collisions within the window
+        for (int i = 0; i < PacketEventsHologramService.MAX_RECOVERIES_PER_WINDOW; i++) {
+            final int currentInteractionId = 302 + (i * 3);
+            harness.service.handleOutgoingSpawnEntity(
+                    player.getUniqueId(), player, currentInteractionId, Optional.of(UUID.randomUUID()), false);
+        }
+        final int expectedAfterCap = 300 + (PacketEventsHologramService.MAX_RECOVERIES_PER_WINDOW + 1) * 3;
+        assertThat(counter.get()).isEqualTo(expectedAfterCap);
+
+        // Next collision inside the same window is rate-limited (no further ID allocations or respawns)
+        harness.sentPackets.clear();
+        final int cappedInteractionId = expectedAfterCap - 1;
+        harness.service.handleOutgoingSpawnEntity(
+                player.getUniqueId(), player, cappedInteractionId, Optional.of(UUID.randomUUID()), false);
+        assertThat(counter.get()).isEqualTo(expectedAfterCap);
+        assertThat(spawnsFor(harness.sentPackets, player)).isEmpty();
+
+        // Advance clock past RECOVERY_WINDOW_MS and verify recovery works again
+        harness.clock.addAndGet(PacketEventsHologramService.RECOVERY_WINDOW_MS + 1L);
+        harness.service.handleOutgoingSpawnEntity(
+                player.getUniqueId(), player, cappedInteractionId - 1, Optional.of(UUID.randomUUID()), false);
+        assertThat(counter.get()).isEqualTo(expectedAfterCap + 3);
+        assertThat(spawnsFor(harness.sentPackets, player)).hasSize(3);
+    }
+
+    @Test
+    void suppressedBodyDisplayIsNotSpawnedTrackedOrDestroyedWhenExternalModelActive() {
+        final World world = mockWorld(UUID.randomUUID(), "world");
+        final Player player = mockPlayer(UUID.randomUUID(), world);
+        final AtomicInteger counter = new AtomicInteger(400);
+        final TestHarness harness = new TestHarness(w -> counter.getAndIncrement(), id -> true, false);
+        harness.onlinePlayers.add(player);
+
+        final Aetheryte aetheryte = createAetheryte(UUID.randomUUID(), "ModelHub", world, 10);
+        harness.service.showAetheryte(aetheryte);
+
+        // bodyDisplayId=400 was NOT spawned; only 401 (text) and 402 (interaction) were spawned
+        assertThat(spawnsFor(harness.sentPackets, player))
+                .extracting(WrapperPlayServerSpawnEntity::getEntityId)
+                .containsExactly(401, 402);
+
+        // Unspawned bodyDisplayId=400 must not be intercepted or trigger collision recovery
+        assertThat(harness.service.handleIncomingInteract(
+                player.getUniqueId(), player, 400, InteractAction.INTERACT_AT, InteractionHand.MAIN_HAND)).isFalse();
+        harness.sentPackets.clear();
+        harness.service.handleOutgoingSpawnEntity(
+                player.getUniqueId(), player, 400, Optional.of(UUID.randomUUID()), false);
+        assertThat(harness.sentPackets).isEmpty();
+
+        // hideAetheryte destroys ONLY spawned IDs 401 and 402 (excludes 400)
+        harness.service.hideAetheryte(aetheryte.id());
+        assertThat(destroyedIdsFor(harness.sentPackets, player)).containsExactlyInAnyOrder(401, 402);
+    }
+
+    @Test
+    void removePlayerAndUserDisconnectClearVisualState() {
+        final World world = mockWorld(UUID.randomUUID(), "world");
+        final Player player = mockPlayer(UUID.randomUUID(), world);
+        final AtomicInteger counter = new AtomicInteger(500);
+        final TestHarness harness = new TestHarness(w -> counter.getAndIncrement(), id -> false, false);
+        harness.onlinePlayers.add(player);
+
+        final Aetheryte aetheryte = createAetheryte(UUID.randomUUID(), "Hub", world, 10);
+        harness.service.showAetheryte(aetheryte);
+
+        harness.service.removePlayer(player.getUniqueId());
+        assertThat(harness.service.handleIncomingInteract(
+                player.getUniqueId(), player, 502, InteractAction.INTERACT_AT, InteractionHand.MAIN_HAND)).isFalse();
+
+        harness.service.showAetheryte(aetheryte);
+        assertThat(harness.service.handleIncomingInteract(
+                player.getUniqueId(), player, 502, InteractAction.INTERACT_AT, InteractionHand.MAIN_HAND)).isTrue();
+
+        harness.service.handleUserDisconnect(player.getUniqueId());
+        assertThat(harness.service.handleIncomingInteract(
+                player.getUniqueId(), player, 502, InteractAction.INTERACT_AT, InteractionHand.MAIN_HAND)).isFalse();
+    }
+
+    @Test
+    void registersAndUnregistersInteractAndCollisionMonitorListeners() {
+        final PacketEventsHologramService service = new PacketEventsHologramService(
+                48.0,
+                VariationRegistry.defaults(),
+                Messages.defaults(),
+                id -> false
+        );
+
+        final ArgumentCaptor<PacketListenerCommon> registeredCaptor =
+                ArgumentCaptor.forClass(PacketListenerCommon.class);
+        org.mockito.Mockito.verify(mockEventManager, org.mockito.Mockito.times(2))
+                .registerListener(registeredCaptor.capture());
+        assertThat(registeredCaptor.getAllValues())
+                .extracting(PacketListenerCommon::getPriority)
+                .containsExactlyInAnyOrder(PacketListenerPriority.NORMAL, PacketListenerPriority.MONITOR);
+
+        service.destroyAll();
+        for (final PacketListenerCommon listener : registeredCaptor.getAllValues()) {
+            org.mockito.Mockito.verify(mockEventManager).unregisterListener(listener);
+        }
     }
 }

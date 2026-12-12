@@ -516,6 +516,7 @@ public final class ClickPortals extends JavaPlugin {
             return NoopHologramService.INSTANCE;
         }
         return new PacketEventsHologramService(
+                this,
                 config.hologramViewDistance(),
                 variations,
                 msgService,

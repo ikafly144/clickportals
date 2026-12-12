@@ -193,6 +193,7 @@ public final class AetheryteListener implements Listener {
         for (final Aetheryte aetheryte : registry.getByWorld(event.getWorld().getUID())) {
             service.modelService().unregisterAetheryte(aetheryte.id());
         }
+        hologramService.unloadWorld(event.getWorld().getUID());
         registry.unloadWorld(event.getWorld().getUID());
     }
 
