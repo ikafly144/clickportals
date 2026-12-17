@@ -19,6 +19,8 @@ package net.sabafly.clickportals.sound;
 
 import io.papermc.paper.math.Position;
 import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -27,11 +29,13 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import net.kyori.adventure.key.Key;
 import net.kyori.adventure.sound.Sound;
 import net.sabafly.clickportals.aetheryte.Aetheryte;
 import net.sabafly.clickportals.aetheryte.AetheryteRegistry;
+import net.sabafly.clickportals.sound.SoundsConfig.CachedAmbient;
 import net.sabafly.clickportals.sound.SoundsConfig.ResolvedAmbient;
 import net.sabafly.clickportals.sound.SoundsConfig.ResolvedSound;
 import net.sabafly.clickportals.sound.SoundsConfig.ResolvedSounds;
@@ -60,6 +64,39 @@ public final class SoundService {
     record AmbientCooldownKey(UUID playerId, UUID aetheryteId) {
     }
 
+    private record AmbientCacheSnapshot(
+            SoundsSection globalSounds,
+            Map<String, AetheryteVariation> variationsRef,
+            CachedAmbient globalAmbient,
+            CachedAmbient fallbackAmbient,
+            Map<String, CachedAmbient> byVariation,
+            double maxConfiguredRange
+    ) {
+        @SuppressWarnings("ReferenceEquality")
+        boolean matches(final SoundsSection global, final Map<String, AetheryteVariation> variations) {
+            return this.variationsRef == variations
+                    && this.globalSounds.equals(global);
+        }
+
+        CachedAmbient resolve(final @Nullable String variationId, final VariationRegistry variationRegistry) {
+            if (variationId == null || variationId.isBlank()) {
+                return globalAmbient;
+            }
+            final CachedAmbient exact = byVariation.get(variationId);
+            if (exact != null) {
+                return exact;
+            }
+            final String normalized = Aetheryte.normalizeVariation(variationId);
+            final CachedAmbient normalizedHit = byVariation.get(normalized);
+            if (normalizedHit != null) {
+                return normalizedHit;
+            }
+            // Trigger VariationRegistry fallback warning for unknown variation IDs
+            variationRegistry.getOrDefault(variationId);
+            return fallbackAmbient;
+        }
+    }
+
     private final @Nullable Plugin plugin;
     private final Supplier<SoundsSection> globalSoundsSupplier;
     private final VariationRegistry variationRegistry;
@@ -71,6 +108,7 @@ public final class SoundService {
     private final AtomicLong tickCounter = new AtomicLong(0L);
     private final AtomicLong taskGeneration = new AtomicLong(0L);
     private final AtomicReference<@Nullable ScheduledTask> ambientTaskRef = new AtomicReference<>();
+    private volatile @Nullable AmbientCacheSnapshot ambientCache;
 
     /**
      * Creates a live {@link SoundService} bound to the owning plugin.
@@ -137,7 +175,7 @@ public final class SoundService {
      * Resolves ambient sound settings for the given variation ID against the current global config.
      */
     public ResolvedAmbient resolveAmbientSound(final @Nullable String variationId) {
-        return resolveVariationSounds(variationId).ambient();
+        return getAmbientCache().resolve(variationId, variationRegistry).resolved();
     }
 
     /**
@@ -223,14 +261,71 @@ public final class SoundService {
     }
 
     /**
-     * Clears cached warning / cooldown state after configuration or variation reload.
+     * Clears cached warning, ambient resolution, and cooldown state after configuration or variation reload.
      */
     public void reload() {
         warnedInvalidKeys.clear();
         lastAmbientPlayTick.clear();
+        ambientCache = null;
+    }
+
+    private AmbientCacheSnapshot getAmbientCache() {
+        final SoundsSection global = globalSoundsSupplier.get();
+        final Map<String, AetheryteVariation> variations = variationRegistry.all();
+        final AmbientCacheSnapshot existing = ambientCache;
+        if (existing != null && existing.matches(global, variations)) {
+            return existing;
+        }
+        final AmbientCacheSnapshot rebuilt = buildAmbientCache(global, variations);
+        ambientCache = rebuilt;
+        return rebuilt;
+    }
+
+    private static AmbientCacheSnapshot buildAmbientCache(
+            final SoundsSection global,
+            final Map<String, AetheryteVariation> variations
+    ) {
+        double max = 0.0;
+        final CachedAmbient globalAmbient = CachedAmbient.from(
+                SoundsSection.inherit().ambient().resolve(global.ambient())
+        );
+        if (globalAmbient.playable()) {
+            max = Math.max(max, globalAmbient.resolved().range());
+        }
+        final Map<String, CachedAmbient> byVariation = new HashMap<>(variations.size() * 2);
+        for (final Map.Entry<String, AetheryteVariation> entry : variations.entrySet()) {
+            final CachedAmbient cached = CachedAmbient.from(
+                    entry.getValue().sounds().ambient().resolve(global.ambient())
+            );
+            byVariation.put(entry.getKey(), cached);
+            if (cached.playable()) {
+                max = Math.max(max, cached.resolved().range());
+            }
+        }
+        final Map<String, CachedAmbient> immutableByVariation = Map.copyOf(byVariation);
+        final CachedAmbient fallbackAmbient = immutableByVariation.getOrDefault(
+                Aetheryte.DEFAULT_VARIATION,
+                globalAmbient
+        );
+        return new AmbientCacheSnapshot(
+                global,
+                variations,
+                globalAmbient,
+                fallbackAmbient,
+                immutableByVariation,
+                Math.min(max, MAX_AMBIENT_SCAN_RANGE)
+        );
     }
 
     private void tickAmbient(final long generation) {
+        tickAmbient(generation, Bukkit::getOnlinePlayers, SoundService::isPlayerOnline);
+    }
+
+    void tickAmbient(
+            final long generation,
+            final Supplier<? extends Collection<? extends Player>> onlinePlayersSupplier,
+            final Predicate<UUID> onlineChecker
+    ) {
         if (!playbackEnabled || plugin == null || taskGeneration.get() != generation) {
             return;
         }
@@ -238,34 +333,45 @@ public final class SoundService {
         final boolean shouldPrune = currentTick % 200L == 0L;
         if (registry.getAll().isEmpty()) {
             if (shouldPrune) {
-                pruneAmbientCooldowns(currentTick, SoundService::isPlayerOnline);
+                pruneAmbientCooldowns(currentTick, onlineChecker);
             }
             return;
         }
         final double maxRange = maxConfiguredAmbientRange();
         if (maxRange <= 0.0) {
             if (shouldPrune) {
-                pruneAmbientCooldowns(currentTick, SoundService::isPlayerOnline);
+                pruneAmbientCooldowns(currentTick, onlineChecker);
             }
             return;
         }
         final int chunkRadius = computeChunkRadius(maxRange);
 
-        for (final Player player : Bukkit.getOnlinePlayers()) {
+        for (final Player player : onlinePlayersSupplier.get()) {
             if (taskGeneration.get() != generation) {
                 return;
             }
-            if (!player.isOnline()) {
+            if (!shouldScheduleAmbientForPlayer(player)) {
                 continue;
             }
             player.getScheduler().run(plugin, scheduled -> playAmbientForPlayer(player, chunkRadius, currentTick, generation), null);
         }
         if (shouldPrune) {
-            pruneAmbientCooldowns(currentTick, SoundService::isPlayerOnline);
+            pruneAmbientCooldowns(currentTick, onlineChecker);
         }
     }
 
-    private void playAmbientForPlayer(
+    boolean shouldScheduleAmbientForPlayer(final Player player) {
+        if (!player.isOnline()) {
+            return false;
+        }
+        final World world = player.getWorld();
+        if (world == null) {
+            return false;
+        }
+        return !registry.getByWorld(world.getUID()).isEmpty();
+    }
+
+    void playAmbientForPlayer(
             final Player player,
             final int chunkRadius,
             final long currentTick,
@@ -283,7 +389,29 @@ public final class SoundService {
             return;
         }
         final UUID worldId = world.getUID();
+        final List<Aetheryte> worldEntries = registry.getByWorld(worldId);
+        if (worldEntries.isEmpty()) {
+            return;
+        }
+        final AmbientCacheSnapshot cache = getAmbientCache();
         final UUID playerId = player.getUniqueId();
+        final double playerX = playerLoc.getX();
+        final double playerY = playerLoc.getY();
+        final double playerZ = playerLoc.getZ();
+
+        final long chunkDiameter = 2L * chunkRadius + 1L;
+        final long chunkCount = chunkDiameter * chunkDiameter;
+
+        if (worldEntries.size() < chunkCount) {
+            for (final Aetheryte aetheryte : worldEntries) {
+                if (taskGeneration.get() != generation) {
+                    return;
+                }
+                tryPlayAmbientForAetheryte(player, playerId, playerX, playerY, playerZ, aetheryte, cache, currentTick, generation);
+            }
+            return;
+        }
+
         final int centerChunkX = playerLoc.getBlockX() >> 4;
         final int centerChunkZ = playerLoc.getBlockZ() >> 4;
 
@@ -297,37 +425,55 @@ public final class SoundService {
                     if (taskGeneration.get() != generation) {
                         return;
                     }
-                    final ResolvedAmbient ambient = resolveAmbientSound(aetheryte.variation());
-                    if (!ambient.isPlayable()) {
-                        continue;
-                    }
-                    final double effectiveRange = Math.min(ambient.range(), MAX_AMBIENT_SCAN_RANGE);
-                    final double ax = aetheryte.blockX() + 0.5;
-                    final double ay = aetheryte.blockY() + 0.5;
-                    final double az = aetheryte.blockZ() + 0.5;
-                    final double dx = playerLoc.getX() - ax;
-                    final double dy = playerLoc.getY() - ay;
-                    final double dz = playerLoc.getZ() - az;
-                    final double distSq = dx * dx + dy * dy + dz * dz;
-
-                    final AmbientCooldownKey cooldownKey = new AmbientCooldownKey(playerId, aetheryte.id());
-                    final Long lastTick = lastAmbientPlayTick.get(cooldownKey);
-                    if (!shouldPlayAmbient(currentTick, lastTick, ambient.intervalTicks(), distSq, effectiveRange)) {
-                        continue;
-                    }
-                    final Key key = resolvePlayableKey(ambient.sound(), "ambient:" + aetheryte.variation());
-                    if (key == null) {
-                        continue;
-                    }
-                    if (taskGeneration.get() != generation) {
-                        return;
-                    }
-                    lastAmbientPlayTick.put(cooldownKey, currentTick);
-                    final Sound sound = Sound.sound(key, Sound.Source.BLOCK, ambient.volume(), ambient.pitch());
-                    playSafely(() -> player.playSound(sound, ax, ay, az));
+                    tryPlayAmbientForAetheryte(player, playerId, playerX, playerY, playerZ, aetheryte, cache, currentTick, generation);
                 }
             }
         }
+    }
+
+    private void tryPlayAmbientForAetheryte(
+            final Player player,
+            final UUID playerId,
+            final double playerX,
+            final double playerY,
+            final double playerZ,
+            final Aetheryte aetheryte,
+            final AmbientCacheSnapshot cache,
+            final long currentTick,
+            final long generation
+    ) {
+        final CachedAmbient ambient = cache.resolve(aetheryte.variation(), variationRegistry);
+        if (!ambient.playable()) {
+            return;
+        }
+        final Key key = ambient.soundKey();
+        if (key == null) {
+            return;
+        }
+        final double effectiveRange = ambient.effectiveRange();
+        final double ax = aetheryte.blockX() + 0.5;
+        final double ay = aetheryte.blockY() + 0.5;
+        final double az = aetheryte.blockZ() + 0.5;
+        final double dx = playerX - ax;
+        final double dy = playerY - ay;
+        final double dz = playerZ - az;
+        final double distSq = dx * dx + dy * dy + dz * dz;
+        if (distSq > effectiveRange * effectiveRange) {
+            return;
+        }
+
+        final AmbientCooldownKey cooldownKey = new AmbientCooldownKey(playerId, aetheryte.id());
+        final Long lastTick = lastAmbientPlayTick.get(cooldownKey);
+        final ResolvedAmbient resolved = ambient.resolved();
+        if (!shouldPlayAmbient(currentTick, lastTick, resolved.intervalTicks(), distSq, effectiveRange)) {
+            return;
+        }
+        if (taskGeneration.get() != generation) {
+            return;
+        }
+        lastAmbientPlayTick.put(cooldownKey, currentTick);
+        final Sound sound = Sound.sound(key, Sound.Source.BLOCK, resolved.volume(), resolved.pitch());
+        playSafely(() -> player.playSound(sound, ax, ay, az));
     }
 
     private static boolean isPlayerOnline(final UUID playerId) {
@@ -349,11 +495,12 @@ public final class SoundService {
 
     void pruneAmbientCooldowns(
             final long currentTick,
-            final java.util.function.Predicate<UUID> onlineChecker
+            final Predicate<UUID> onlineChecker
     ) {
         if (lastAmbientPlayTick.isEmpty()) {
             return;
         }
+        final AmbientCacheSnapshot cache = getAmbientCache();
         lastAmbientPlayTick.entrySet().removeIf(entry -> {
             final AmbientCooldownKey key = entry.getKey();
             if (!onlineChecker.test(key.playerId())) {
@@ -363,29 +510,17 @@ public final class SoundService {
             if (aetheryteOpt.isEmpty()) {
                 return true;
             }
-            final ResolvedAmbient resolved = resolveAmbientSound(aetheryteOpt.get().variation());
-            if (!resolved.isPlayable()) {
+            final CachedAmbient resolved = cache.resolve(aetheryteOpt.get().variation(), variationRegistry);
+            if (!resolved.playable()) {
                 return true;
             }
             final long lastTick = entry.getValue();
-            return currentTick - lastTick >= resolved.intervalTicks();
+            return currentTick - lastTick >= resolved.resolved().intervalTicks();
         });
     }
 
     double maxConfiguredAmbientRange() {
-        double max = 0.0;
-        final SoundsSection global = globalSoundsSupplier.get();
-        final ResolvedAmbient globalResolved = SoundsSection.inherit().resolve(global).ambient();
-        if (globalResolved.isPlayable()) {
-            max = Math.max(max, globalResolved.range());
-        }
-        for (final AetheryteVariation variation : variationRegistry.all().values()) {
-            final ResolvedAmbient resolved = variation.sounds().resolve(global).ambient();
-            if (resolved.isPlayable()) {
-                max = Math.max(max, resolved.range());
-            }
-        }
-        return Math.min(max, MAX_AMBIENT_SCAN_RANGE);
+        return getAmbientCache().maxConfiguredRange();
     }
 
     static int computeChunkRadius(final double maxRange) {

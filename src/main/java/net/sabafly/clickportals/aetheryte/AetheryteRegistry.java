@@ -27,7 +27,6 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.UnaryOperator;
 import org.bukkit.NamespacedKey;
 import org.bukkit.World;
@@ -839,8 +838,7 @@ public final class AetheryteRegistry {
      * Looks up all Aetherytes located within the specified chunk in O(1) time.
      */
     public List<Aetheryte> getByChunk(final UUID worldId, final int chunkX, final int chunkZ) {
-        final List<Aetheryte> list = byChunk.get(new ChunkPosKey(worldId, chunkX, chunkZ));
-        return list == null ? List.of() : List.copyOf(list);
+        return byChunk.getOrDefault(new ChunkPosKey(worldId, chunkX, chunkZ), List.of());
     }
 
     /**
@@ -949,7 +947,15 @@ public final class AetheryteRegistry {
         }
         byPos.put(aetheryte.posKey(), aetheryte);
         final ChunkPosKey chunkKey = new ChunkPosKey(aetheryte.worldId(), aetheryte.blockX() >> 4, aetheryte.blockZ() >> 4);
-        byChunk.computeIfAbsent(chunkKey, k -> new CopyOnWriteArrayList<>()).add(aetheryte);
+        byChunk.compute(chunkKey, (k, existingList) -> {
+            if (existingList == null || existingList.isEmpty()) {
+                return List.of(aetheryte);
+            }
+            final List<Aetheryte> updated = new ArrayList<>(existingList.size() + 1);
+            updated.addAll(existingList);
+            updated.add(aetheryte);
+            return List.copyOf(updated);
+        });
         ownerCounts.merge(aetheryte.ownerId(), 1, Integer::sum);
         ownerVariationCounts.merge(new OwnerVariationKey(aetheryte.ownerId(), aetheryte.variation()), 1, Integer::sum);
         if (aetheryte.networkId() != null) {
@@ -962,8 +968,16 @@ public final class AetheryteRegistry {
         byPos.remove(existing.posKey(), existing);
         final ChunkPosKey oldChunkKey = new ChunkPosKey(existing.worldId(), existing.blockX() >> 4, existing.blockZ() >> 4);
         byChunk.computeIfPresent(oldChunkKey, (k, list) -> {
-            list.removeIf(a -> a.id().equals(existing.id()));
-            return list.isEmpty() ? null : list;
+            if (list.size() == 1 && list.get(0).id().equals(existing.id())) {
+                return null;
+            }
+            final List<Aetheryte> updated = new ArrayList<>(list.size());
+            for (final Aetheryte entry : list) {
+                if (!entry.id().equals(existing.id())) {
+                    updated.add(entry);
+                }
+            }
+            return updated.isEmpty() ? null : List.copyOf(updated);
         });
         ownerCounts.computeIfPresent(existing.ownerId(), (k, count) -> count > 1 ? count - 1 : null);
         ownerVariationCounts.computeIfPresent(
