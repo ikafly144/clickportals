@@ -1264,6 +1264,58 @@ class AetheryteListenerTest {
         assertThat(registry.getByWorld(WORLD_ID)).isEmpty();
     }
 
+    @Test
+    void onWorldUnloadFlushesCoalescedDirtyWorldBeforeUnloading() {
+        final PersistentDataContainer pdc = mock(PersistentDataContainer.class);
+        final UUID coalescedWorldId = UUID.randomUUID();
+        final World coalescedWorld = mock(World.class);
+        when(coalescedWorld.getUID()).thenReturn(coalescedWorldId);
+        when(coalescedWorld.getName()).thenReturn("coalesced_world");
+        when(coalescedWorld.getPersistentDataContainer()).thenReturn(pdc);
+
+        final List<Runnable> scheduledFlushes = new ArrayList<>();
+        final AetheryteRegistry coalescedRegistry = new AetheryteRegistry(
+                scheduledFlushes::add,
+                id -> id.equals(coalescedWorldId) ? coalescedWorld : null
+        );
+        final Aetheryte aetheryte = new Aetheryte(
+                UUID.randomUUID(), "PendingSave", coalescedWorldId, "coalesced_world", 10, 64, 10, UUID.randomUUID(), 100L
+        );
+        coalescedRegistry.register(coalescedWorld, aetheryte);
+        assertThat(scheduledFlushes).hasSize(1);
+        verify(pdc, never()).set(eq(AetheryteRegistry.WORLD_AETHERYTES_KEY), any(), any());
+
+        final AetheryteModelService modelService = mock(AetheryteModelService.class);
+        final HologramService hologramService = mock(HologramService.class);
+        final AetheryteService unloadService = new AetheryteService(
+                plugin,
+                coalescedRegistry,
+                VariationRegistry.defaults(),
+                hologramService,
+                modelService,
+                Messages.defaults(),
+                () -> -1,
+                () -> 0,
+                () -> 0.0,
+                p -> 0L,
+                (p, ticks) -> {},
+                (player, source, dest) -> WarpEvaluation.permitted(Component.text("Free"))
+        );
+        final AetheryteListener unloadListener = new AetheryteListener(
+                plugin,
+                coalescedRegistry,
+                unloadService,
+                new AetheryteDialogFactory(unloadService),
+                hologramService,
+                Messages.defaults()
+        );
+
+        unloadListener.onWorldUnload(new WorldUnloadEvent(coalescedWorld));
+
+        verify(pdc).set(eq(AetheryteRegistry.WORLD_AETHERYTES_KEY), any(), eq(List.of(aetheryte)));
+        assertThat(coalescedRegistry.getByWorld(coalescedWorldId)).isEmpty();
+    }
+
     private static void stubFlatSafeTerrain(final World mockWorld) {
         final Block safeFloor = mock(Block.class);
         when(safeFloor.isSolid()).thenReturn(true);

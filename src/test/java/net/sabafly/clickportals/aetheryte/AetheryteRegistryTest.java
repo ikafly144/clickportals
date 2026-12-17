@@ -22,14 +22,23 @@ import static org.assertj.core.api.Assertions.within;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.bukkit.NamespacedKey;
 import org.bukkit.World;
 import org.bukkit.entity.Marker;
 import org.bukkit.persistence.PersistentDataContainer;
+import org.bukkit.persistence.PersistentDataType;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -40,17 +49,18 @@ class AetheryteRegistryTest {
 
     private AetheryteRegistry registry;
     private World world;
+    private PersistentDataContainer worldPdc;
     private Map<NamespacedKey, Object> worldPdcStore;
 
     @BeforeEach
     void setUp() {
         registry = new AetheryteRegistry();
         worldPdcStore = new HashMap<>();
-        final PersistentDataContainer pdc = AetheryteDataTypeTest.createInMemoryContainer(worldPdcStore);
+        worldPdc = AetheryteDataTypeTest.createInMemoryContainer(worldPdcStore);
         world = mock(World.class);
         when(world.getUID()).thenReturn(WORLD_ID);
         when(world.getName()).thenReturn(WORLD_NAME);
-        when(world.getPersistentDataContainer()).thenReturn(pdc);
+        when(world.getPersistentDataContainer()).thenReturn(worldPdc);
     }
 
     @Test
@@ -374,5 +384,306 @@ class AetheryteRegistryTest {
 
         final AetheryteRegistry reloaded = new AetheryteRegistry();
         assertThat(reloaded.loadWorld(world)).containsExactly(updated);
+    }
+
+    @Test
+    void loadWorldBatchesMultiNetworkHubGroupingInDeterministicOrder() {
+        final UUID owner = UUID.randomUUID();
+        final UUID hub1 = UUID.randomUUID();
+        final UUID hub2 = UUID.randomUUID();
+        final UUID hub3 = UUID.randomUUID();
+        final List<UUID> hubs = List.of(hub1, hub2, hub3);
+
+        final List<AetheryteNetwork> storedNetworks = new ArrayList<>();
+        // Store in descending timestamp order to verify sorting
+        for (int i = 29; i >= 0; i--) {
+            final UUID hubId = hubs.get(i % hubs.size());
+            storedNetworks.add(new AetheryteNetwork(
+                    UUID.randomUUID(),
+                    String.format("Net-%02d", i),
+                    WORLD_ID,
+                    WORLD_NAME,
+                    owner,
+                    "Owner",
+                    1_000L + i,
+                    AetheryteVisibility.PUBLIC,
+                    Set.of(),
+                    hubId
+            ));
+        }
+        worldPdc.set(
+                AetheryteRegistry.WORLD_NETWORKS_KEY,
+                PersistentDataType.LIST.listTypeFrom(AetheryteNetworkDataType.INSTANCE),
+                storedNetworks
+        );
+
+        final AetheryteRegistry fresh = new AetheryteRegistry();
+        fresh.loadWorld(world);
+
+        assertThat(fresh.getAllNetworks()).hasSize(30);
+        assertThat(fresh.getNetworksByWorld(WORLD_ID)).hasSize(30);
+        for (final UUID hubId : hubs) {
+            final List<AetheryteNetwork> hubNets = fresh.getNetworksByHub(hubId);
+            assertThat(hubNets).hasSize(10);
+            assertThat(hubNets).isSameAs(fresh.getNetworksByHub(hubId));
+            for (int i = 1; i < hubNets.size(); i++) {
+                assertThat(hubNets.get(i - 1).createdAt()).isLessThan(hubNets.get(i).createdAt());
+            }
+        }
+
+        fresh.unloadWorld(WORLD_ID);
+        for (final UUID hubId : hubs) {
+            assertThat(fresh.getNetworksByHub(hubId)).isEmpty();
+        }
+        assertThat(fresh.getAllNetworks()).isEmpty();
+    }
+
+    @Test
+    void incrementalSortedCachesMaintainOrderAndReferenceIdentityAcrossMutations() {
+        final UUID world2Id = UUID.fromString("bbbbbbbb-0000-0000-0000-000000000002");
+        final Map<NamespacedKey, Object> world2Pdc = new HashMap<>();
+        final World world2 = mockWorld(world2Id, "world_nether", world2Pdc);
+        final UUID owner = UUID.randomUUID();
+
+        final Aetheryte aLate = new Aetheryte(UUID.randomUUID(), "Charlie", WORLD_ID, WORLD_NAME, 30, 64, 0, owner, 300L);
+        final Aetheryte aEarlyB = new Aetheryte(UUID.randomUUID(), "Bravo", WORLD_ID, WORLD_NAME, 20, 64, 0, owner, 100L);
+        final Aetheryte aEarlyA = new Aetheryte(UUID.randomUUID(), "Alpha", WORLD_ID, WORLD_NAME, 10, 64, 0, owner, 100L);
+        final Aetheryte aOtherWorld = new Aetheryte(UUID.randomUUID(), "Nether", world2Id, "world_nether", 5, 64, 0, owner, 200L);
+
+        registry.register(world, aLate);
+        registry.register(world, aEarlyB);
+        registry.register(world, aEarlyA);
+        registry.register(world2, aOtherWorld);
+
+        final List<Aetheryte> allRef = registry.getAll();
+        final List<Aetheryte> world1Ref = registry.getByWorld(WORLD_ID);
+        assertThat(allRef).containsExactly(aEarlyA, aEarlyB, aOtherWorld, aLate);
+        assertThat(world1Ref).containsExactly(aEarlyA, aEarlyB, aLate);
+        assertThat(registry.getAll()).isSameAs(allRef);
+        assertThat(registry.getByWorld(WORLD_ID)).isSameAs(world1Ref);
+
+        // Rename aEarlyB to "Aardvark" so it sorts before "Alpha"
+        final Aetheryte renamed = registry.update(world, aEarlyB.id(), a -> a.withName("Aardvark")).orElseThrow();
+        assertThat(registry.getByWorld(WORLD_ID)).containsExactly(renamed, aEarlyA, aLate);
+        assertThat(registry.getAll()).containsExactly(renamed, aEarlyA, aOtherWorld, aLate);
+
+        // Move aLate from world1 to world2
+        final Aetheryte moved = registry.update(world, aLate.id(), a -> new Aetheryte(
+                a.id(), a.name(), world2Id, "world_nether", a.blockX(), a.blockY(), a.blockZ(), a.ownerId(), a.createdAt()
+        )).orElseThrow();
+        assertThat(registry.getByWorld(WORLD_ID)).containsExactly(renamed, aEarlyA);
+        assertThat(registry.getByWorld(world2Id)).containsExactly(aOtherWorld, moved);
+        assertThat(registry.getAll()).containsExactly(renamed, aEarlyA, aOtherWorld, moved);
+
+        // Network incremental cache order + hub move
+        final AetheryteNetwork net2 = new AetheryteNetwork(
+                UUID.randomUUID(), "NetB", WORLD_ID, WORLD_NAME, owner, "Owner", 200L, AetheryteVisibility.PUBLIC, Set.of(), renamed.id()
+        );
+        final AetheryteNetwork net1 = new AetheryteNetwork(
+                UUID.randomUUID(), "NetA", WORLD_ID, WORLD_NAME, owner, "Owner", 100L, AetheryteVisibility.PUBLIC, Set.of(), renamed.id()
+        );
+        registry.registerNetwork(world, net2);
+        registry.registerNetwork(world, net1);
+        final List<AetheryteNetwork> hubRef = registry.getNetworksByHub(renamed.id());
+        assertThat(hubRef).containsExactly(net1, net2);
+        assertThat(registry.getNetworksByHub(renamed.id())).isSameAs(hubRef);
+
+        final AetheryteNetwork movedNet = registry.updateNetwork(world, net1.id(), n -> n.withHubAetheryteId(aEarlyA.id())).orElseThrow();
+        assertThat(registry.getNetworksByHub(renamed.id())).containsExactly(net2);
+        assertThat(registry.getNetworksByHub(aEarlyA.id())).containsExactly(movedNet);
+
+        registry.unregisterNetwork(world, movedNet.id());
+        assertThat(registry.getNetworksByHub(aEarlyA.id())).isEmpty();
+        assertThat(registry.getAllNetworks()).containsExactly(net2);
+    }
+
+    @Test
+    void coalescedDirtyWorldFlushHandlesUnloadDisableAndUnloadedWorldsSafely() {
+        final UUID world2Id = UUID.fromString("bbbbbbbb-0000-0000-0000-000000000002");
+        final Map<NamespacedKey, Object> world2Pdc = new HashMap<>();
+        final World world2 = mockWorld(world2Id, "world_nether", world2Pdc);
+
+        final Map<UUID, World> activeWorlds = new ConcurrentHashMap<>();
+        activeWorlds.put(WORLD_ID, world);
+        activeWorlds.put(world2Id, world2);
+        final List<Runnable> scheduledFlushes = new ArrayList<>();
+
+        final AetheryteRegistry coalesced = new AetheryteRegistry(scheduledFlushes::add, activeWorlds::get);
+        final UUID owner = UUID.randomUUID();
+        final Aetheryte a1 = new Aetheryte(UUID.randomUUID(), "A1", WORLD_ID, WORLD_NAME, 1, 64, 1, owner, 100L);
+        final Aetheryte a2 = new Aetheryte(UUID.randomUUID(), "A2", WORLD_ID, WORLD_NAME, 2, 64, 2, owner, 200L);
+        final Aetheryte b1 = new Aetheryte(UUID.randomUUID(), "B1", world2Id, "world_nether", 3, 64, 3, owner, 300L);
+
+        coalesced.register(world, a1);
+        coalesced.register(world, a2);
+        coalesced.register(world2, b1);
+
+        // Multiple mutations across worlds coalesce into a single scheduled flush
+        assertThat(scheduledFlushes).hasSize(1);
+        assertThat(worldPdcStore).doesNotContainKey(AetheryteRegistry.WORLD_AETHERYTES_KEY);
+        assertThat(world2Pdc).doesNotContainKey(AetheryteRegistry.WORLD_AETHERYTES_KEY);
+
+        // Running the scheduled flush persists both worlds
+        scheduledFlushes.remove(0).run();
+        assertThat(new AetheryteRegistry().loadWorld(world)).containsExactly(a1, a2);
+        assertThat(new AetheryteRegistry().loadWorld(world2)).containsExactly(b1);
+
+        // Pending mutation flushed synchronously before world unload
+        final Aetheryte a3 = new Aetheryte(UUID.randomUUID(), "A3", WORLD_ID, WORLD_NAME, 4, 64, 4, owner, 400L);
+        coalesced.register(world, a3);
+        assertThat(scheduledFlushes).hasSize(1);
+        coalesced.flushWorld(world);
+        coalesced.unloadWorld(WORLD_ID);
+        activeWorlds.remove(WORLD_ID);
+        assertThat(new AetheryteRegistry().loadWorld(world)).containsExactly(a1, a2, a3);
+
+        // Running the stale scheduled task after unload does not overwrite or throw
+        scheduledFlushes.remove(0).run();
+        assertThat(new AetheryteRegistry().loadWorld(world)).containsExactly(a1, a2, a3);
+
+        // Pending mutation flushed synchronously on disable before clear()
+        final Aetheryte b2 = new Aetheryte(UUID.randomUUID(), "B2", world2Id, "world_nether", 5, 64, 5, owner, 500L);
+        coalesced.register(world2, b2);
+        assertThat(scheduledFlushes).hasSize(1);
+        coalesced.flushDirtyWorlds();
+        coalesced.clear();
+        assertThat(new AetheryteRegistry().loadWorld(world2)).containsExactly(b1, b2);
+
+        // World becoming unloaded before scheduled flush runs is skipped safely without throwing
+        final Aetheryte b3 = new Aetheryte(UUID.randomUUID(), "B3", world2Id, "world_nether", 6, 64, 6, owner, 600L);
+        coalesced.register(world2, b3);
+        activeWorlds.remove(world2Id);
+        while (!scheduledFlushes.isEmpty()) {
+            scheduledFlushes.remove(0).run();
+        }
+        // PDC remains at b1, b2 because world2 was unloaded before the scheduled flush ran
+        assertThat(new AetheryteRegistry().loadWorld(world2)).containsExactly(b1, b2);
+    }
+
+    @Test
+    void crossWorldUpdateAndHubCascadeMarkAllTouchedWorldsDirty() {
+        final UUID world2Id = UUID.fromString("bbbbbbbb-0000-0000-0000-000000000002");
+        final Map<NamespacedKey, Object> world2Pdc = new HashMap<>();
+        final World world2 = mockWorld(world2Id, "world_nether", world2Pdc);
+        final Map<UUID, World> activeWorlds = Map.of(WORLD_ID, world, world2Id, world2);
+        final List<Runnable> scheduledFlushes = new ArrayList<>();
+        final AetheryteRegistry coalesced = new AetheryteRegistry(scheduledFlushes::add, activeWorlds::get);
+        final UUID owner = UUID.randomUUID();
+
+        // Cross-world update moves Aetheryte from world1 to world2
+        final Aetheryte mover = new Aetheryte(UUID.randomUUID(), "Mover", WORLD_ID, WORLD_NAME, 10, 64, 10, owner, 100L);
+        coalesced.register(world, mover);
+        coalesced.flushDirtyWorlds();
+        scheduledFlushes.clear();
+
+        coalesced.update(world, mover.id(), a -> new Aetheryte(
+                a.id(), a.name(), world2Id, "world_nether", 20, 64, 20, a.ownerId(), a.createdAt()
+        ));
+        coalesced.flushDirtyWorlds();
+        assertThat(new AetheryteRegistry().loadWorld(world)).isEmpty();
+        assertThat(new AetheryteRegistry().loadWorld(world2)).hasSize(1);
+
+        // Cross-world Hub cascade removes hub in world1 and child in world2
+        final Aetheryte hub = new Aetheryte(UUID.randomUUID(), "Hub", WORLD_ID, WORLD_NAME, 0, 64, 0, owner, 200L);
+        coalesced.register(world, hub);
+        final AetheryteNetwork net = new AetheryteNetwork(
+                UUID.randomUUID(), "HubNet", WORLD_ID, WORLD_NAME, owner, "Owner", 201L, AetheryteVisibility.PUBLIC, Set.of(), hub.id()
+        );
+        coalesced.registerNetwork(world, net);
+        final Aetheryte crossWorldChild = new Aetheryte(
+                UUID.randomUUID(), "ChildInW2", world2Id, "world_nether", 50, 64, 50, owner, 202L,
+                Aetheryte.DEFAULT_VARIATION, "Owner", AetheryteVisibility.PUBLIC, Set.of(), net.id()
+        );
+        coalesced.register(world2, crossWorldChild);
+        coalesced.flushDirtyWorlds();
+
+        final var cascade = coalesced.unregisterHubCascade(world, hub.id()).orElseThrow();
+        assertThat(cascade.removedChildren()).containsExactly(crossWorldChild);
+        coalesced.flushDirtyWorlds();
+
+        assertThat(new AetheryteRegistry().loadWorld(world)).isEmpty();
+        assertThat(new AetheryteRegistry().loadWorld(world2)).extracting(Aetheryte::id).containsExactly(mover.id());
+    }
+
+    @Test
+    void concurrentCrossWorldWritesMaintainConsistentStateAndPdc() throws Exception {
+        final int workerCount = 4;
+        final int perWorldWrites = 25;
+        final int sharedWorldWrites = 10;
+        final List<World> workerWorlds = new ArrayList<>();
+        for (int i = 0; i < workerCount; i++) {
+            workerWorlds.add(mockWorld(UUID.randomUUID(), "worker_world_" + i, new HashMap<>()));
+        }
+
+        final AetheryteRegistry concurrentRegistry = new AetheryteRegistry();
+        final ExecutorService executor = Executors.newFixedThreadPool(workerCount);
+        final CountDownLatch startLatch = new CountDownLatch(1);
+        final List<Future<?>> futures = new ArrayList<>();
+        try {
+            for (int w = 0; w < workerCount; w++) {
+                final int workerIndex = w;
+                final World workerWorld = workerWorlds.get(w);
+                final UUID owner = UUID.randomUUID();
+                futures.add(executor.submit(() -> {
+                    startLatch.await();
+                    for (int i = 0; i < perWorldWrites; i++) {
+                        final Aetheryte entry = new Aetheryte(
+                                UUID.randomUUID(),
+                                "W" + workerIndex + "_" + i,
+                                workerWorld.getUID(),
+                                workerWorld.getName(),
+                                i * 10,
+                                64,
+                                workerIndex * 10,
+                                owner,
+                                1_000L + (long) i * workerCount + workerIndex
+                        );
+                        assertThat(concurrentRegistry.tryRegister(workerWorld, entry, -1, -1, 0.0))
+                                .isEqualTo(AetheryteRegistry.RegistrationOutcome.REGISTERED);
+                    }
+                    for (int i = 0; i < sharedWorldWrites; i++) {
+                        final Aetheryte sharedEntry = new Aetheryte(
+                                UUID.randomUUID(),
+                                "S" + workerIndex + "_" + i,
+                                WORLD_ID,
+                                WORLD_NAME,
+                                workerIndex * 100 + i,
+                                64,
+                                0,
+                                owner,
+                                5_000L + (long) i * workerCount + workerIndex
+                        );
+                        assertThat(concurrentRegistry.tryRegister(world, sharedEntry, -1, -1, 0.0))
+                                .isEqualTo(AetheryteRegistry.RegistrationOutcome.REGISTERED);
+                    }
+                    return null;
+                }));
+            }
+            startLatch.countDown();
+            for (final Future<?> future : futures) {
+                future.get(15, TimeUnit.SECONDS);
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+
+        final int expectedTotal = workerCount * (perWorldWrites + sharedWorldWrites);
+        assertThat(concurrentRegistry.getAll()).hasSize(expectedTotal);
+        assertThat(concurrentRegistry.getByWorld(WORLD_ID)).hasSize(workerCount * sharedWorldWrites);
+        assertThat(new AetheryteRegistry().loadWorld(world)).hasSize(workerCount * sharedWorldWrites);
+
+        for (final World workerWorld : workerWorlds) {
+            assertThat(concurrentRegistry.getByWorld(workerWorld.getUID())).hasSize(perWorldWrites);
+            assertThat(new AetheryteRegistry().loadWorld(workerWorld)).hasSize(perWorldWrites);
+        }
+    }
+
+    private static World mockWorld(final UUID id, final String name, final Map<NamespacedKey, Object> pdcStore) {
+        final PersistentDataContainer pdc = AetheryteDataTypeTest.createInMemoryContainer(pdcStore);
+        final World mocked = mock(World.class);
+        when(mocked.getUID()).thenReturn(id);
+        when(mocked.getName()).thenReturn(name);
+        when(mocked.getPersistentDataContainer()).thenReturn(pdc);
+        return mocked;
     }
 }

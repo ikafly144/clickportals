@@ -100,7 +100,20 @@ public final class ClickPortals extends JavaPlugin {
         );
         this.variationRegistry = variations;
 
-        final AetheryteRegistry aetheryteRegistry = new AetheryteRegistry();
+        final AetheryteRegistry aetheryteRegistry = new AetheryteRegistry(
+                task -> {
+                    if (!isEnabled()) {
+                        task.run();
+                        return;
+                    }
+                    try {
+                        Bukkit.getGlobalRegionScheduler().execute(this, task);
+                    } catch (final Throwable t) {
+                        task.run();
+                    }
+                },
+                Bukkit::getWorld
+        );
         this.registry = aetheryteRegistry;
 
         final AetheryteModelService modelSvc = createModelService();
@@ -251,6 +264,7 @@ public final class ClickPortals extends JavaPlugin {
             hologramService = null;
         }
         if (registry != null) {
+            registry.flushDirtyWorlds();
             registry.clear();
             registry = null;
         }
