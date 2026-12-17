@@ -18,6 +18,7 @@
 package net.sabafly.clickportals.aetheryte;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.within;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -374,5 +375,37 @@ class AetheryteRegistryTest {
 
         final AetheryteRegistry reloaded = new AetheryteRegistry();
         assertThat(reloaded.loadWorld(world)).containsExactly(updated);
+    }
+
+    @Test
+    void getByChunkReturnsCopyFreeUnmodifiableSnapshotsThatUpdateOnMutation() {
+        final UUID owner = UUID.randomUUID();
+        final Aetheryte first = new Aetheryte(
+                UUID.randomUUID(), "First", WORLD_ID, WORLD_NAME, 2, 64, 3, owner, 100L);
+        final Aetheryte second = new Aetheryte(
+                UUID.randomUUID(), "Second", WORLD_ID, WORLD_NAME, 5, 64, 7, owner, 200L);
+
+        assertThat(registry.getByChunk(WORLD_ID, 0, 0)).isSameAs(List.of());
+
+        registry.register(world, first);
+        final List<Aetheryte> snap1 = registry.getByChunk(WORLD_ID, 0, 0);
+        final List<Aetheryte> snap2 = registry.getByChunk(WORLD_ID, 0, 0);
+        assertThat(snap1).isSameAs(snap2).containsExactly(first);
+        assertThatThrownBy(() -> snap1.add(second)).isInstanceOf(UnsupportedOperationException.class);
+
+        registry.register(world, second);
+        final List<Aetheryte> snap3 = registry.getByChunk(WORLD_ID, 0, 0);
+        assertThat(snap3).isNotSameAs(snap1).containsExactly(first, second);
+        assertThat(snap1).containsExactly(first);
+        assertThat(registry.getByChunk(WORLD_ID, 0, 0)).isSameAs(snap3);
+        assertThatThrownBy(() -> snap3.remove(0)).isInstanceOf(UnsupportedOperationException.class);
+
+        registry.unregister(world, first.id());
+        final List<Aetheryte> snap4 = registry.getByChunk(WORLD_ID, 0, 0);
+        assertThat(snap4).isNotSameAs(snap3).containsExactly(second);
+        assertThat(snap3).containsExactly(first, second);
+
+        registry.unregister(world, second.id());
+        assertThat(registry.getByChunk(WORLD_ID, 0, 0)).isSameAs(List.of());
     }
 }
