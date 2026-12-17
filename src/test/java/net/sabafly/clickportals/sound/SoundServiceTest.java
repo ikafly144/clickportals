@@ -18,11 +18,30 @@
 package net.sabafly.clickportals.sound;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyDouble;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
+import io.papermc.paper.threadedregions.scheduler.EntityScheduler;
+import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
+import java.lang.management.ManagementFactory;
+import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import net.kyori.adventure.key.Key;
+import net.kyori.adventure.sound.Sound;
 import net.sabafly.clickportals.aetheryte.Aetheryte;
 import net.sabafly.clickportals.aetheryte.AetheryteRegistry;
 import net.sabafly.clickportals.sound.SoundsConfig.AmbientSoundSection;
@@ -32,6 +51,12 @@ import net.sabafly.clickportals.sound.SoundsConfig.SoundEntry;
 import net.sabafly.clickportals.sound.SoundsConfig.SoundsSection;
 import net.sabafly.clickportals.variation.AetheryteVariation;
 import net.sabafly.clickportals.variation.VariationRegistry;
+import org.bukkit.Location;
+import org.bukkit.World;
+import org.bukkit.entity.Player;
+import org.bukkit.persistence.PersistentDataContainer;
+import org.bukkit.plugin.Plugin;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.slf4j.Logger;
 
@@ -229,5 +254,299 @@ class SoundServiceTest {
 
         assertThat(service.ambientCooldownCacheSize()).isEqualTo(1);
         assertThat(service.hasAmbientCooldownEntry(onlinePlayer, activeAetheryte.id())).isTrue();
+    }
+
+    @Test
+    void ambientCacheInvalidatesOnReloadAndGlobalConfigSwap() {
+        final AtomicReference<SoundsSection> globalRef = new AtomicReference<>(SoundsSection.defaults());
+        final SoundService service = new SoundService(
+                null,
+                globalRef::get,
+                VariationRegistry.defaults(),
+                new AetheryteRegistry(),
+                mock(Logger.class),
+                true
+        );
+
+        final ResolvedAmbient first = service.resolveAmbientSound(Aetheryte.DEFAULT_VARIATION);
+        final ResolvedAmbient second = service.resolveAmbientSound(Aetheryte.DEFAULT_VARIATION);
+        assertThat(first).isSameAs(second);
+        assertThat(service.maxConfiguredAmbientRange()).isEqualTo(AmbientSoundSection.DEFAULT_RANGE);
+
+        // Swapping the global config reference without calling reload() invalidates the cache
+        final SoundsSection updatedGlobal = new SoundsSection(
+                SoundEntry.inherit(), SoundEntry.inherit(), SoundEntry.inherit(),
+                SoundEntry.inherit(), SoundEntry.inherit(), SoundEntry.inherit(),
+                SoundEntry.inherit(), SoundEntry.inherit(),
+                new AmbientSoundSection(true, "custom:new_hum", 0.9f, 1.5f, 36.0, 40)
+        );
+        globalRef.set(updatedGlobal);
+
+        final ResolvedAmbient afterSwap = service.resolveAmbientSound(Aetheryte.DEFAULT_VARIATION);
+        assertThat(afterSwap).isNotSameAs(first);
+        assertThat(afterSwap.sound()).isEqualTo("custom:new_hum");
+        assertThat(afterSwap.range()).isEqualTo(36.0);
+        assertThat(service.maxConfiguredAmbientRange()).isEqualTo(36.0);
+
+        // Explicit reload() clears cache and cooldowns
+        final UUID playerId = UUID.randomUUID();
+        final UUID aetheryteId = UUID.randomUUID();
+        service.recordAmbientCooldownForTest(playerId, aetheryteId, 10L);
+        service.reload();
+        assertThat(service.ambientCooldownCacheSize()).isZero();
+        final ResolvedAmbient afterReload = service.resolveAmbientSound(Aetheryte.DEFAULT_VARIATION);
+        assertThat(afterReload).isNotSameAs(afterSwap).isEqualTo(afterSwap);
+    }
+
+    @Test
+    void tickAmbientSkipsEmptyAndNullWorldsAndSchedulesOnlyPopulatedWorlds() {
+        final AetheryteRegistry registry = new AetheryteRegistry();
+        final UUID populatedWorldId = UUID.randomUUID();
+        final UUID emptyWorldId = UUID.randomUUID();
+        final World populatedWorld = mockWorld(populatedWorldId, "world");
+        final World emptyWorld = mockWorld(emptyWorldId, "world_empty");
+
+        registry.register(populatedWorld, new Aetheryte(
+                UUID.randomUUID(), "Portal", populatedWorldId, "world", 0, 64, 0, UUID.randomUUID(), 1L));
+
+        final Plugin plugin = mock(Plugin.class);
+        final SoundService service = new SoundService(
+                plugin,
+                SoundsSection::defaults,
+                VariationRegistry.defaults(),
+                registry,
+                mock(Logger.class),
+                true
+        );
+
+        final EntityScheduler populatedScheduler = mock(EntityScheduler.class);
+        final Player populatedPlayer = mock(Player.class);
+        when(populatedPlayer.isOnline()).thenReturn(true);
+        when(populatedPlayer.getWorld()).thenReturn(populatedWorld);
+        when(populatedPlayer.getScheduler()).thenReturn(populatedScheduler);
+
+        final EntityScheduler emptyScheduler = mock(EntityScheduler.class);
+        final Player emptyPlayer = mock(Player.class);
+        when(emptyPlayer.isOnline()).thenReturn(true);
+        when(emptyPlayer.getWorld()).thenReturn(emptyWorld);
+        when(emptyPlayer.getScheduler()).thenReturn(emptyScheduler);
+
+        final EntityScheduler nullWorldScheduler = mock(EntityScheduler.class);
+        final Player nullWorldPlayer = mock(Player.class);
+        when(nullWorldPlayer.isOnline()).thenReturn(true);
+        when(nullWorldPlayer.getWorld()).thenReturn(null);
+        when(nullWorldPlayer.getScheduler()).thenReturn(nullWorldScheduler);
+
+        final Player offlinePlayer = mock(Player.class);
+        when(offlinePlayer.isOnline()).thenReturn(false);
+
+        assertThat(service.shouldScheduleAmbientForPlayer(populatedPlayer)).isTrue();
+        assertThat(service.shouldScheduleAmbientForPlayer(emptyPlayer)).isFalse();
+        assertThat(service.shouldScheduleAmbientForPlayer(nullWorldPlayer)).isFalse();
+        assertThat(service.shouldScheduleAmbientForPlayer(offlinePlayer)).isFalse();
+
+        service.tickAmbient(
+                0L,
+                () -> List.of(populatedPlayer, emptyPlayer, nullWorldPlayer, offlinePlayer),
+                id -> true
+        );
+
+        verify(populatedScheduler, times(1)).run(eq(plugin), any(), isNull());
+        verify(emptyScheduler, never()).run(any(), any(), any());
+        verify(nullWorldScheduler, never()).run(any(), any(), any());
+    }
+
+    @Test
+    void playAmbientForPlayerHandlesAdaptiveWorldScanChunkScanCooldownsAndMalformedKeys() {
+        final AetheryteRegistry registry = new AetheryteRegistry();
+        final UUID worldId = UUID.randomUUID();
+        final UUID emptyWorldId = UUID.randomUUID();
+        final World world = mockWorld(worldId, "world");
+        final World emptyWorld = mockWorld(emptyWorldId, "world_empty");
+        final UUID ownerId = UUID.randomUUID();
+
+        final AetheryteVariation base = AetheryteVariation.defaultVariation();
+        final SoundsSection malformedSounds = new SoundsSection(
+                SoundEntry.inherit(), SoundEntry.inherit(), SoundEntry.inherit(),
+                SoundEntry.inherit(), SoundEntry.inherit(), SoundEntry.inherit(),
+                SoundEntry.inherit(), SoundEntry.inherit(),
+                new AmbientSoundSection(true, "INVALID KEY WITH SPACES!", 0.6f, 1.0f, 12.0, 80)
+        );
+        final AetheryteVariation malformedVariation = new AetheryteVariation(
+                base.displayName(), base.item(), base.recipe(), base.model(), base.hitbox(),
+                base.teleport(), base.placement(), base.limit(), base.warp(), base.bettermodel(),
+                malformedSounds
+        );
+        final VariationRegistry variations = new VariationRegistry(
+                Map.of(Aetheryte.DEFAULT_VARIATION, base, "broken", malformedVariation),
+                mock(Logger.class)
+        );
+
+        final Aetheryte nearValid = new Aetheryte(
+                UUID.randomUUID(), "Near", worldId, "world", 4, 64, 4, ownerId, 1L, Aetheryte.DEFAULT_VARIATION);
+        final Aetheryte nearMalformed = new Aetheryte(
+                UUID.randomUUID(), "Broken", worldId, "world", 5, 64, 5, ownerId, 2L, "broken");
+        final Aetheryte farValid = new Aetheryte(
+                UUID.randomUUID(), "Far", worldId, "world", 50, 64, 50, ownerId, 3L, Aetheryte.DEFAULT_VARIATION);
+        registry.register(world, nearValid);
+        registry.register(world, nearMalformed);
+        registry.register(world, farValid);
+
+        final SoundService service = new SoundService(
+                null,
+                SoundsSection::defaults,
+                variations,
+                registry,
+                mock(Logger.class),
+                true
+        );
+
+        final UUID playerId = UUID.randomUUID();
+        final Player player = mock(Player.class);
+        when(player.isOnline()).thenReturn(true);
+        when(player.isValid()).thenReturn(true);
+        when(player.getUniqueId()).thenReturn(playerId);
+        when(player.getLocation()).thenReturn(new Location(world, 4.5, 64.5, 4.5));
+
+        // Adaptive world-list scan path (3 entries < 9 chunks for chunkRadius=1)
+        service.playAmbientForPlayer(player, 1, 10L, 0L);
+        verify(player, times(1)).playSound(any(Sound.class), eq(4.5), eq(64.5), eq(4.5));
+        assertThat(service.hasAmbientCooldownEntry(playerId, nearValid.id())).isTrue();
+        assertThat(service.hasAmbientCooldownEntry(playerId, nearMalformed.id())).isFalse();
+        assertThat(service.hasAmbientCooldownEntry(playerId, farValid.id())).isFalse();
+
+        // Still on cooldown at tick 50 (< 80 ticks)
+        service.playAmbientForPlayer(player, 1, 50L, 0L);
+        verify(player, times(1)).playSound(any(Sound.class), anyDouble(), anyDouble(), anyDouble());
+
+        // Cooldown expired at tick 90 (90 - 10 >= 80)
+        service.playAmbientForPlayer(player, 1, 90L, 0L);
+        verify(player, times(2)).playSound(any(Sound.class), eq(4.5), eq(64.5), eq(4.5));
+
+        // Player moved to empty world before task ran -> exits safely
+        when(player.getLocation()).thenReturn(new Location(emptyWorld, 4.5, 64.5, 4.5));
+        service.playAmbientForPlayer(player, 1, 200L, 0L);
+        verify(player, times(2)).playSound(any(Sound.class), anyDouble(), anyDouble(), anyDouble());
+
+        // Chunk-grid scan path (>= 9 entries for chunkRadius=1)
+        for (int i = 0; i < 12; i++) {
+            registry.register(world, new Aetheryte(
+                    UUID.randomUUID(), "Extra" + i, worldId, "world",
+                    100 + i * 32, 64, 100 + i * 32, ownerId, 10L + i));
+        }
+        when(player.getLocation()).thenReturn(new Location(world, 4.5, 64.5, 4.5));
+        service.playAmbientForPlayer(player, 1, 200L, 0L);
+        verify(player, times(3)).playSound(any(Sound.class), eq(4.5), eq(64.5), eq(4.5));
+    }
+
+    @Test
+    @Tag("performance")
+    void ambientScanScale200PlayersRange64AcrossEmptyAndPopulatedWorlds() {
+        final AetheryteRegistry registry = new AetheryteRegistry();
+        final UUID populatedWorldId = UUID.randomUUID();
+        final UUID emptyWorldId = UUID.randomUUID();
+        final World populatedWorld = mockWorld(populatedWorldId, "world");
+        final World emptyWorld = mockWorld(emptyWorldId, "world_empty");
+
+        // 20 portals in populatedWorld (sparse: 20 < 121 chunks at range 64)
+        final UUID ownerId = UUID.randomUUID();
+        for (int i = 0; i < 20; i++) {
+            registry.register(populatedWorld, new Aetheryte(
+                    UUID.randomUUID(), "P" + i, populatedWorldId, "world",
+                    i * 32, 64, i * 32, ownerId, i + 1L));
+        }
+
+        final SoundsSection range64Global = new SoundsSection(
+                SoundEntry.inherit(), SoundEntry.inherit(), SoundEntry.inherit(),
+                SoundEntry.inherit(), SoundEntry.inherit(), SoundEntry.inherit(),
+                SoundEntry.inherit(), SoundEntry.inherit(),
+                new AmbientSoundSection(true, AmbientSoundSection.DEFAULT_SOUND, 0.6f, 1.2f, 64.0, 80)
+        );
+        final Plugin plugin = mock(Plugin.class);
+        final SoundService service = new SoundService(
+                plugin,
+                () -> range64Global,
+                VariationRegistry.defaults(),
+                registry,
+                mock(Logger.class),
+                true
+        );
+
+        final AtomicInteger scheduledTasks = new AtomicInteger();
+        final List<Player> players = new ArrayList<>(200);
+        for (int i = 0; i < 200; i++) {
+            final boolean inEmptyWorld = i < 100;
+            final World w = inEmptyWorld ? emptyWorld : populatedWorld;
+            final Location loc = new Location(w, (i % 20) * 32.0 + 4.0, 64.0, (i % 20) * 32.0 + 4.0);
+            players.add(createLightweightPlayer(UUID.randomUUID(), w, loc, scheduledTasks));
+        }
+
+        // Warmup
+        for (int iter = 0; iter < 5; iter++) {
+            service.tickAmbient(0L, () -> players, id -> true);
+        }
+        scheduledTasks.set(0);
+
+        final var threadMx = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
+        final int iterations = 20;
+        final long allocBefore = threadMx.getCurrentThreadAllocatedBytes();
+        final long startNs = System.nanoTime();
+        for (int iter = 0; iter < iterations; iter++) {
+            service.tickAmbient(0L, () -> players, id -> true);
+        }
+        final long elapsedNs = System.nanoTime() - startNs;
+        final long allocBytes = threadMx.getCurrentThreadAllocatedBytes() - allocBefore;
+        final double avgMs = (elapsedNs / 1_000_000.0) / iterations;
+        final double avgAllocKb = (allocBytes / 1024.0) / iterations;
+
+        System.out.printf(Locale.US,
+                "[Ambient Scale 200 players range=64 x%d ticks] scheduled=%d/tick, avg=%.3f ms/tick, total=%.2f ms, alloc=%.1f KB/tick%n",
+                iterations, scheduledTasks.get() / iterations, avgMs, elapsedNs / 1_000_000.0, avgAllocKb);
+
+        // Only the 100 populated-world players are scheduled per tick (100 empty-world players skipped)
+        assertThat(scheduledTasks.get()).isEqualTo(100 * iterations);
+        assertThat(avgMs).isLessThan(10.0);
+    }
+
+    private static World mockWorld(final UUID worldId, final String name) {
+        final World world = mock(World.class);
+        when(world.getUID()).thenReturn(worldId);
+        when(world.getName()).thenReturn(name);
+        when(world.getPersistentDataContainer()).thenReturn(mock(PersistentDataContainer.class));
+        return world;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Player createLightweightPlayer(
+            final UUID playerId,
+            final World world,
+            final Location location,
+            final AtomicInteger scheduledCounter
+    ) {
+        final EntityScheduler scheduler = (EntityScheduler) Proxy.newProxyInstance(
+                EntityScheduler.class.getClassLoader(),
+                new Class<?>[]{EntityScheduler.class},
+                (proxy, method, args) -> {
+                    if ("run".equals(method.getName()) && args != null && args.length >= 2 && args[1] instanceof Consumer<?> task) {
+                        scheduledCounter.incrementAndGet();
+                        ((Consumer<ScheduledTask>) task).accept(null);
+                        return null;
+                    }
+                    return null;
+                }
+        );
+        return (Player) Proxy.newProxyInstance(
+                Player.class.getClassLoader(),
+                new Class<?>[]{Player.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "isOnline", "isValid" -> true;
+                    case "getUniqueId" -> playerId;
+                    case "getWorld" -> world;
+                    case "getLocation" -> location;
+                    case "getScheduler" -> scheduler;
+                    case "playSound" -> null;
+                    default -> null;
+                }
+        );
     }
 }

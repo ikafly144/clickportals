@@ -18,6 +18,9 @@
 package net.sabafly.clickportals.sound;
 
 import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import net.kyori.adventure.key.InvalidKeyException;
 import net.kyori.adventure.key.Key;
 import org.jspecify.annotations.Nullable;
@@ -32,6 +35,9 @@ import org.spongepowered.configurate.objectmapping.meta.Setting;
  */
 public final class SoundsConfig {
 
+    private static final int MAX_PARSED_KEY_CACHE_SIZE = 512;
+    private static final Map<String, Optional<Key>> PARSED_KEY_CACHE = new ConcurrentHashMap<>();
+
     private SoundsConfig() {
     }
 
@@ -43,6 +49,18 @@ public final class SoundsConfig {
         if (rawSound == null) {
             return null;
         }
+        final Optional<Key> cached = PARSED_KEY_CACHE.get(rawSound);
+        if (cached != null) {
+            return cached.orElse(null);
+        }
+        final Key parsed = parseSoundKeyUncached(rawSound);
+        if (PARSED_KEY_CACHE.size() < MAX_PARSED_KEY_CACHE_SIZE) {
+            PARSED_KEY_CACHE.putIfAbsent(rawSound, Optional.ofNullable(parsed));
+        }
+        return parsed;
+    }
+
+    private static @Nullable Key parseSoundKeyUncached(final String rawSound) {
         final String stripped = rawSound.strip();
         if (stripped.isEmpty() || "none".equalsIgnoreCase(stripped)) {
             return null;
@@ -97,6 +115,28 @@ public final class SoundsConfig {
                     && range > 0.0
                     && intervalTicks > 0
                     && parseSoundKey(sound) != null;
+        }
+    }
+
+    /**
+     * Pre-parsed, immutable ambient sound entry caching the Adventure {@link Key},
+     * playability flag, and clamped scan range for hot-path ambient playback.
+     */
+    public record CachedAmbient(
+            ResolvedAmbient resolved,
+            @Nullable Key soundKey,
+            boolean playable,
+            double effectiveRange
+    ) {
+        public static CachedAmbient from(final ResolvedAmbient resolved) {
+            final Key key = parseSoundKey(resolved.sound());
+            final boolean playable = resolved.enabled()
+                    && resolved.volume() > 0.0f
+                    && resolved.range() > 0.0
+                    && resolved.intervalTicks() > 0
+                    && key != null;
+            final double effectiveRange = Math.min(resolved.range(), AmbientSoundSection.MAX_RANGE);
+            return new CachedAmbient(resolved, key, playable, effectiveRange);
         }
     }
 
