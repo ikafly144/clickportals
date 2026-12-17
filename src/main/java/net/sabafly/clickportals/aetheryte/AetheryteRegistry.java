@@ -18,6 +18,7 @@
 package net.sabafly.clickportals.aetheryte;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
@@ -27,6 +28,9 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.UnaryOperator;
 import org.bukkit.NamespacedKey;
 import org.bukkit.World;
@@ -102,79 +106,131 @@ public final class AetheryteRegistry {
     private final Map<UUID, Integer> networkMemberCounts = new ConcurrentHashMap<>();
     private final Map<UUID, AetheryteNetwork> networksById = new ConcurrentHashMap<>();
     private final Map<UUID, List<AetheryteNetwork>> networksByWorldCache = new ConcurrentHashMap<>();
+    private final Map<UUID, Map<UUID, AetheryteNetwork>> networksByHubIndex = new ConcurrentHashMap<>();
     private final Map<UUID, List<AetheryteNetwork>> networksByHubCache = new ConcurrentHashMap<>();
     private final Map<UUID, Integer> ownerNetworkCounts = new ConcurrentHashMap<>();
     private final Set<UUID> loadedWorlds = ConcurrentHashMap.newKeySet();
+    private final Map<UUID, World> knownWorlds = new ConcurrentHashMap<>();
+    private final Set<UUID> dirtyWorlds = ConcurrentHashMap.newKeySet();
+    private final Map<UUID, Object> worldSaveLocks = new ConcurrentHashMap<>();
+    private final Object stateLock = new Object();
+    private final AtomicBoolean flushScheduled = new AtomicBoolean(false);
+    private final @Nullable Consumer<Runnable> flushScheduler;
+    private final @Nullable Function<UUID, @Nullable World> worldResolver;
     private volatile List<Aetheryte> allCache = List.of();
     private volatile List<AetheryteNetwork> allNetworksCache = List.of();
 
     /**
+     * Creates a registry with immediate post-lock PDC persistence.
+     */
+    public AetheryteRegistry() {
+        this(null, null);
+    }
+
+    /**
+     * Creates a registry that coalesces dirty-world PDC flushes through the given scheduler.
+     *
+     * @param flushScheduler callback that schedules a flush runnable (e.g. via {@code Bukkit.getGlobalRegionScheduler()}),
+     *                       or {@code null} for immediate post-lock persistence
+     * @param worldResolver  resolver from world UUID to loaded {@link World} (e.g. {@code Bukkit::getWorld}),
+     *                       or {@code null} to resolve from known loaded worlds
+     */
+    public AetheryteRegistry(
+            final @Nullable Consumer<Runnable> flushScheduler,
+            final @Nullable Function<UUID, @Nullable World> worldResolver
+    ) {
+        this.flushScheduler = flushScheduler;
+        this.worldResolver = worldResolver;
+    }
+
+    /**
      * Loads all Aetherytes and networks stored in the given world's {@link PersistentDataContainer} into memory.
      */
-    public synchronized List<Aetheryte> loadWorld(final World world) {
+    public List<Aetheryte> loadWorld(final World world) {
         final UUID worldId = world.getUID();
-        loadedWorlds.add(worldId);
+        final String worldName = world.getName();
         final PersistentDataContainer pdc = world.getPersistentDataContainer();
-
         final List<AetheryteNetwork> storedNetworks = pdc.get(WORLD_NETWORKS_KEY, NETWORK_LIST_TYPE);
-        if (storedNetworks != null && !storedNetworks.isEmpty()) {
-            for (final AetheryteNetwork net : storedNetworks) {
-                final AetheryteNetwork normalizedNet = new AetheryteNetwork(
-                        net.id(),
-                        net.name(),
-                        worldId,
-                        world.getName(),
-                        net.ownerId(),
-                        net.ownerName(),
-                        net.createdAt(),
-                        net.visibility(),
-                        net.invitedPlayers(),
-                        net.hubAetheryteId()
-                );
-                final AetheryteNetwork previousNet = indexNetworkEntry(normalizedNet);
-                if (previousNet != null && !previousNet.worldId().equals(worldId)) {
-                    rebuildNetworkWorldCache(previousNet.worldId());
-                }
-                if (previousNet != null && !Objects.equals(previousNet.hubAetheryteId(), normalizedNet.hubAetheryteId())) {
-                    rebuildNetworkHubCache(previousNet.hubAetheryteId());
-                }
-                rebuildNetworkHubCache(normalizedNet.hubAetheryteId());
-            }
-            rebuildNetworkWorldCache(worldId);
-            rebuildAllNetworksCache();
-        }
-
         final List<Aetheryte> stored = pdc.get(WORLD_AETHERYTES_KEY, LIST_TYPE);
-        if (stored == null || stored.isEmpty()) {
-            return List.of();
-        }
-        final List<Aetheryte> loaded = new ArrayList<>(stored.size());
-        for (final Aetheryte entry : stored) {
-            final Aetheryte normalized = new Aetheryte(
-                    entry.id(),
-                    entry.name(),
-                    worldId,
-                    world.getName(),
-                    entry.blockX(),
-                    entry.blockY(),
-                    entry.blockZ(),
-                    entry.ownerId(),
-                    entry.createdAt(),
-                    entry.variation(),
-                    entry.ownerName(),
-                    entry.visibility(),
-                    entry.invitedPlayers(),
-                    entry.networkId()
-            );
-            final Aetheryte previous = indexEntry(normalized);
-            if (previous != null && !previous.worldId().equals(worldId)) {
-                rebuildWorldCache(previous.worldId());
+
+        synchronized (stateLock) {
+            loadedWorlds.add(worldId);
+            knownWorlds.put(worldId, world);
+
+            if (storedNetworks != null && !storedNetworks.isEmpty()) {
+                final Set<UUID> affectedPrevNetWorlds = new HashSet<>();
+                final Set<UUID> affectedHubIds = new HashSet<>();
+                for (final AetheryteNetwork net : storedNetworks) {
+                    final AetheryteNetwork normalizedNet = new AetheryteNetwork(
+                            net.id(),
+                            net.name(),
+                            worldId,
+                            worldName,
+                            net.ownerId(),
+                            net.ownerName(),
+                            net.createdAt(),
+                            net.visibility(),
+                            net.invitedPlayers(),
+                            net.hubAetheryteId()
+                    );
+                    final AetheryteNetwork previousNet = indexNetworkEntry(normalizedNet);
+                    if (previousNet != null && !previousNet.worldId().equals(worldId)) {
+                        affectedPrevNetWorlds.add(previousNet.worldId());
+                    }
+                    if (previousNet != null
+                            && previousNet.hubAetheryteId() != null
+                            && !Objects.equals(previousNet.hubAetheryteId(), normalizedNet.hubAetheryteId())) {
+                        affectedHubIds.add(previousNet.hubAetheryteId());
+                    }
+                    if (normalizedNet.hubAetheryteId() != null) {
+                        affectedHubIds.add(normalizedNet.hubAetheryteId());
+                    }
+                }
+                for (final UUID prevWorldId : affectedPrevNetWorlds) {
+                    rebuildNetworkWorldCache(prevWorldId);
+                }
+                for (final UUID hubId : affectedHubIds) {
+                    rebuildNetworkHubCache(hubId);
+                }
+                rebuildNetworkWorldCache(worldId);
+                rebuildAllNetworksCache();
             }
-            loaded.add(normalized);
+
+            if (stored == null || stored.isEmpty()) {
+                return List.of();
+            }
+            final List<Aetheryte> loaded = new ArrayList<>(stored.size());
+            final Set<UUID> affectedPrevWorlds = new HashSet<>();
+            for (final Aetheryte entry : stored) {
+                final Aetheryte normalized = new Aetheryte(
+                        entry.id(),
+                        entry.name(),
+                        worldId,
+                        worldName,
+                        entry.blockX(),
+                        entry.blockY(),
+                        entry.blockZ(),
+                        entry.ownerId(),
+                        entry.createdAt(),
+                        entry.variation(),
+                        entry.ownerName(),
+                        entry.visibility(),
+                        entry.invitedPlayers(),
+                        entry.networkId()
+                );
+                final Aetheryte previous = indexEntry(normalized);
+                if (previous != null && !previous.worldId().equals(worldId)) {
+                    affectedPrevWorlds.add(previous.worldId());
+                }
+                loaded.add(normalized);
+            }
+            for (final UUID prevWorldId : affectedPrevWorlds) {
+                rebuildWorldCache(prevWorldId);
+            }
+            rebuildWorldCache(worldId);
+            rebuildAllCache();
+            return List.copyOf(loaded);
         }
-        rebuildWorldCache(worldId);
-        rebuildAllCache();
-        return List.copyOf(loaded);
     }
 
     /**
@@ -203,53 +259,70 @@ public final class AetheryteRegistry {
     /**
      * Removes all Aetherytes belonging to the specified world from the in-memory index.
      */
-    public synchronized void unloadWorld(final UUID worldId) {
-        loadedWorlds.remove(worldId);
-        final List<Aetheryte> removed = new ArrayList<>();
-        byId.values().removeIf(aetheryte -> {
-            if (aetheryte.worldId().equals(worldId)) {
-                removed.add(aetheryte);
-                return true;
+    public void unloadWorld(final UUID worldId) {
+        synchronized (stateLock) {
+            loadedWorlds.remove(worldId);
+            knownWorlds.remove(worldId);
+            dirtyWorlds.remove(worldId);
+            final List<Aetheryte> removed = new ArrayList<>();
+            byId.values().removeIf(aetheryte -> {
+                if (aetheryte.worldId().equals(worldId)) {
+                    removed.add(aetheryte);
+                    return true;
+                }
+                return false;
+            });
+            for (final Aetheryte entry : removed) {
+                removeFromIndexes(entry);
             }
-            return false;
-        });
-        for (final Aetheryte entry : removed) {
-            removeFromIndexes(entry);
-        }
-        byWorldCache.remove(worldId);
-        if (!removed.isEmpty()) {
-            rebuildAllCache();
-        }
-        final List<AetheryteNetwork> removedNets = new ArrayList<>();
-        networksById.values().removeIf(net -> {
-            if (net.worldId().equals(worldId)) {
-                removedNets.add(net);
-                return true;
+            byWorldCache.remove(worldId);
+            if (!removed.isEmpty()) {
+                rebuildAllCache();
             }
-            return false;
-        });
-        for (final AetheryteNetwork net : removedNets) {
-            removeNetworkFromIndexes(net);
-            rebuildNetworkHubCache(net.hubAetheryteId());
-        }
-        networksByWorldCache.remove(worldId);
-        if (!removedNets.isEmpty()) {
-            rebuildAllNetworksCache();
+            final List<AetheryteNetwork> removedNets = new ArrayList<>();
+            networksById.values().removeIf(net -> {
+                if (net.worldId().equals(worldId)) {
+                    removedNets.add(net);
+                    return true;
+                }
+                return false;
+            });
+            final Set<UUID> affectedHubIds = new HashSet<>();
+            for (final AetheryteNetwork net : removedNets) {
+                removeNetworkFromIndexes(net);
+                if (net.hubAetheryteId() != null) {
+                    affectedHubIds.add(net.hubAetheryteId());
+                }
+            }
+            for (final UUID hubId : affectedHubIds) {
+                rebuildNetworkHubCache(hubId);
+            }
+            networksByWorldCache.remove(worldId);
+            if (!removedNets.isEmpty()) {
+                rebuildAllNetworksCache();
+            }
         }
     }
 
     /**
      * Registers a new Aetheryte in memory and persists the updated list to the world's PDC.
      */
-    public synchronized void register(final World world, final Aetheryte aetheryte) {
-        loadedWorlds.add(world.getUID());
-        final Aetheryte existing = indexEntry(aetheryte);
-        if (existing != null && !existing.worldId().equals(world.getUID())) {
-            rebuildWorldCache(existing.worldId());
+    public void register(final World world, final Aetheryte aetheryte) {
+        final UUID worldId = world.getUID();
+        final Set<UUID> touchedWorlds = new HashSet<>(2);
+        synchronized (stateLock) {
+            loadedWorlds.add(worldId);
+            loadedWorlds.add(aetheryte.worldId());
+            knownWorlds.put(worldId, world);
+            final Aetheryte existing = indexEntry(aetheryte);
+            updateAetheryteCachesOnPut(existing, aetheryte);
+            touchedWorlds.add(worldId);
+            touchedWorlds.add(aetheryte.worldId());
+            if (existing != null) {
+                touchedWorlds.add(existing.worldId());
+            }
         }
-        rebuildWorldCache(world.getUID());
-        rebuildAllCache();
-        saveWorld(world);
+        persistTouchedWorlds(world, touchedWorlds);
     }
 
     /**
@@ -260,34 +333,40 @@ public final class AetheryteRegistry {
      * @param maxVariation maximum Aetherytes of this variation per player ({@code < 0} for unlimited)
      * @param minDistance  minimum block distance to existing Aetherytes in the same world ({@code <= 0} to disable)
      */
-    public synchronized RegistrationOutcome tryRegister(
+    public RegistrationOutcome tryRegister(
             final World world,
             final Aetheryte aetheryte,
             final int maxGlobal,
             final int maxVariation,
             final double minDistance
     ) {
-        loadedWorlds.add(world.getUID());
-        final BlockPosKey posKey = aetheryte.posKey();
-        if (byPos.containsKey(posKey)) {
-            return RegistrationOutcome.ALREADY_EXISTS;
+        final UUID worldId = world.getUID();
+        final Set<UUID> touchedWorlds = new HashSet<>(2);
+        synchronized (stateLock) {
+            loadedWorlds.add(worldId);
+            knownWorlds.put(worldId, world);
+            final BlockPosKey posKey = aetheryte.posKey();
+            if (byPos.containsKey(posKey)) {
+                return RegistrationOutcome.ALREADY_EXISTS;
+            }
+            if (minDistance > 0.0 && findWithinDistance(worldId, aetheryte.blockX(), aetheryte.blockY(), aetheryte.blockZ(), minDistance).isPresent()) {
+                return RegistrationOutcome.TOO_CLOSE;
+            }
+            if (maxGlobal >= 0 && countByOwner(aetheryte.ownerId()) >= maxGlobal) {
+                return RegistrationOutcome.GLOBAL_LIMIT_REACHED;
+            }
+            if (maxVariation >= 0 && countByOwnerAndVariation(aetheryte.ownerId(), aetheryte.variation()) >= maxVariation) {
+                return RegistrationOutcome.VARIATION_LIMIT_REACHED;
+            }
+            final Aetheryte existing = indexEntry(aetheryte);
+            updateAetheryteCachesOnPut(existing, aetheryte);
+            touchedWorlds.add(worldId);
+            touchedWorlds.add(aetheryte.worldId());
+            if (existing != null) {
+                touchedWorlds.add(existing.worldId());
+            }
         }
-        if (minDistance > 0.0 && findWithinDistance(world.getUID(), aetheryte.blockX(), aetheryte.blockY(), aetheryte.blockZ(), minDistance).isPresent()) {
-            return RegistrationOutcome.TOO_CLOSE;
-        }
-        if (maxGlobal >= 0 && countByOwner(aetheryte.ownerId()) >= maxGlobal) {
-            return RegistrationOutcome.GLOBAL_LIMIT_REACHED;
-        }
-        if (maxVariation >= 0 && countByOwnerAndVariation(aetheryte.ownerId(), aetheryte.variation()) >= maxVariation) {
-            return RegistrationOutcome.VARIATION_LIMIT_REACHED;
-        }
-        final Aetheryte existing = indexEntry(aetheryte);
-        if (existing != null && !existing.worldId().equals(world.getUID())) {
-            rebuildWorldCache(existing.worldId());
-        }
-        rebuildWorldCache(world.getUID());
-        rebuildAllCache();
-        saveWorld(world);
+        persistTouchedWorlds(world, touchedWorlds);
         return RegistrationOutcome.REGISTERED;
     }
 
@@ -295,37 +374,37 @@ public final class AetheryteRegistry {
      * Atomically verifies Hub validity and per-player network limits before creating and persisting a new
      * Hub-attached {@link AetheryteNetwork} (#27).
      */
-    public synchronized RegistrationOutcome tryCreateNetwork(
+    public RegistrationOutcome tryCreateNetwork(
             final World world,
             final AetheryteNetwork network,
             final int maxGlobalNetworks,
             final int maxVariationNetworks
     ) {
         final UUID worldId = world.getUID();
-        loadedWorlds.add(worldId);
-        final @Nullable UUID hubId = network.hubAetheryteId();
-        final @Nullable Aetheryte hub = hubId != null ? byId.get(hubId) : null;
-        if (hub == null || !hub.worldId().equals(worldId) || !network.worldId().equals(worldId) || hub.networkId() != null) {
-            return RegistrationOutcome.NETWORK_HUB_REQUIRED;
+        final Set<UUID> touchedWorlds = new HashSet<>(2);
+        synchronized (stateLock) {
+            loadedWorlds.add(worldId);
+            knownWorlds.put(worldId, world);
+            final @Nullable UUID hubId = network.hubAetheryteId();
+            final @Nullable Aetheryte hub = hubId != null ? byId.get(hubId) : null;
+            if (hub == null || !hub.worldId().equals(worldId) || !network.worldId().equals(worldId) || hub.networkId() != null) {
+                return RegistrationOutcome.NETWORK_HUB_REQUIRED;
+            }
+            if (maxGlobalNetworks >= 0 && countNetworksByOwner(network.ownerId()) >= maxGlobalNetworks) {
+                return RegistrationOutcome.GLOBAL_NETWORK_LIMIT_REACHED;
+            }
+            if (maxVariationNetworks >= 0
+                    && countNetworksByOwnerAndVariation(network.ownerId(), hub.variation()) >= maxVariationNetworks) {
+                return RegistrationOutcome.VARIATION_NETWORK_LIMIT_REACHED;
+            }
+            final AetheryteNetwork previousNet = indexNetworkEntry(network);
+            updateNetworkCachesOnPut(previousNet, network);
+            touchedWorlds.add(worldId);
+            if (previousNet != null) {
+                touchedWorlds.add(previousNet.worldId());
+            }
         }
-        if (maxGlobalNetworks >= 0 && countNetworksByOwner(network.ownerId()) >= maxGlobalNetworks) {
-            return RegistrationOutcome.GLOBAL_NETWORK_LIMIT_REACHED;
-        }
-        if (maxVariationNetworks >= 0
-                && countNetworksByOwnerAndVariation(network.ownerId(), hub.variation()) >= maxVariationNetworks) {
-            return RegistrationOutcome.VARIATION_NETWORK_LIMIT_REACHED;
-        }
-        final AetheryteNetwork previousNet = indexNetworkEntry(network);
-        if (previousNet != null && !previousNet.worldId().equals(worldId)) {
-            rebuildNetworkWorldCache(previousNet.worldId());
-        }
-        if (previousNet != null && !Objects.equals(previousNet.hubAetheryteId(), network.hubAetheryteId())) {
-            rebuildNetworkHubCache(previousNet.hubAetheryteId());
-        }
-        rebuildNetworkWorldCache(worldId);
-        rebuildNetworkHubCache(network.hubAetheryteId());
-        rebuildAllNetworksCache();
-        saveWorld(world);
+        persistTouchedWorlds(world, touchedWorlds);
         return RegistrationOutcome.REGISTERED;
     }
 
@@ -333,7 +412,7 @@ public final class AetheryteRegistry {
      * Atomically verifies Aetheryte and network limits/distance and registers a network Aetheryte (creating a new
      * {@link AetheryteNetwork} when {@code newNetwork != null}, or joining an existing network otherwise) (#27).
      */
-    public synchronized RegistrationOutcome tryRegisterInNetwork(
+    public RegistrationOutcome tryRegisterInNetwork(
             final World world,
             final Aetheryte aetheryte,
             final @Nullable AetheryteNetwork newNetwork,
@@ -346,73 +425,73 @@ public final class AetheryteRegistry {
             final double maxNetworkDistance
     ) {
         final UUID worldId = world.getUID();
-        loadedWorlds.add(worldId);
-        final BlockPosKey posKey = aetheryte.posKey();
-        if (byPos.containsKey(posKey)) {
-            return RegistrationOutcome.ALREADY_EXISTS;
-        }
-        if (minDistance > 0.0 && findWithinDistance(worldId, aetheryte.blockX(), aetheryte.blockY(), aetheryte.blockZ(), minDistance).isPresent()) {
-            return RegistrationOutcome.TOO_CLOSE;
-        }
-        if (maxGlobal >= 0 && countByOwner(aetheryte.ownerId()) >= maxGlobal) {
-            return RegistrationOutcome.GLOBAL_LIMIT_REACHED;
-        }
-        if (maxVariation >= 0 && countByOwnerAndVariation(aetheryte.ownerId(), aetheryte.variation()) >= maxVariation) {
-            return RegistrationOutcome.VARIATION_LIMIT_REACHED;
-        }
-        final UUID targetNetworkId = aetheryte.networkId();
-        if (targetNetworkId == null) {
-            return RegistrationOutcome.NETWORK_NOT_FOUND;
-        }
-        if (newNetwork != null) {
-            if (!newNetwork.id().equals(targetNetworkId) || !newNetwork.worldId().equals(worldId)) {
+        final Set<UUID> touchedWorlds = new HashSet<>(2);
+        synchronized (stateLock) {
+            loadedWorlds.add(worldId);
+            knownWorlds.put(worldId, world);
+            final BlockPosKey posKey = aetheryte.posKey();
+            if (byPos.containsKey(posKey)) {
+                return RegistrationOutcome.ALREADY_EXISTS;
+            }
+            if (minDistance > 0.0 && findWithinDistance(worldId, aetheryte.blockX(), aetheryte.blockY(), aetheryte.blockZ(), minDistance).isPresent()) {
+                return RegistrationOutcome.TOO_CLOSE;
+            }
+            if (maxGlobal >= 0 && countByOwner(aetheryte.ownerId()) >= maxGlobal) {
+                return RegistrationOutcome.GLOBAL_LIMIT_REACHED;
+            }
+            if (maxVariation >= 0 && countByOwnerAndVariation(aetheryte.ownerId(), aetheryte.variation()) >= maxVariation) {
+                return RegistrationOutcome.VARIATION_LIMIT_REACHED;
+            }
+            final UUID targetNetworkId = aetheryte.networkId();
+            if (targetNetworkId == null) {
                 return RegistrationOutcome.NETWORK_NOT_FOUND;
             }
-            if (maxGlobalNetworks >= 0 && countNetworksByOwner(newNetwork.ownerId()) >= maxGlobalNetworks) {
-                return RegistrationOutcome.GLOBAL_NETWORK_LIMIT_REACHED;
+            if (newNetwork != null) {
+                if (!newNetwork.id().equals(targetNetworkId) || !newNetwork.worldId().equals(worldId)) {
+                    return RegistrationOutcome.NETWORK_NOT_FOUND;
+                }
+                if (maxGlobalNetworks >= 0 && countNetworksByOwner(newNetwork.ownerId()) >= maxGlobalNetworks) {
+                    return RegistrationOutcome.GLOBAL_NETWORK_LIMIT_REACHED;
+                }
+                if (maxVariationNetworks >= 0
+                        && countNetworksByOwnerAndVariation(newNetwork.ownerId(), aetheryte.variation()) >= maxVariationNetworks) {
+                    return RegistrationOutcome.VARIATION_NETWORK_LIMIT_REACHED;
+                }
+                if (maxNetworkAetherytes == 0) {
+                    return RegistrationOutcome.NETWORK_AETHERYTE_LIMIT_REACHED;
+                }
+                final AetheryteNetwork previousNet = indexNetworkEntry(newNetwork);
+                updateNetworkCachesOnPut(previousNet, newNetwork);
+                if (previousNet != null) {
+                    touchedWorlds.add(previousNet.worldId());
+                }
+            } else {
+                final AetheryteNetwork existingNet = networksById.get(targetNetworkId);
+                if (existingNet == null || !existingNet.worldId().equals(worldId)) {
+                    return RegistrationOutcome.NETWORK_NOT_FOUND;
+                }
+                final @Nullable UUID hubId = existingNet.hubAetheryteId();
+                final @Nullable Aetheryte hub = hubId != null ? byId.get(hubId) : null;
+                if (hub == null || !hub.worldId().equals(worldId) || hub.networkId() != null) {
+                    return RegistrationOutcome.NETWORK_HUB_REQUIRED;
+                }
+                if (maxNetworkAetherytes >= 0 && countAetherytesInNetwork(targetNetworkId) >= maxNetworkAetherytes) {
+                    return RegistrationOutcome.NETWORK_AETHERYTE_LIMIT_REACHED;
+                }
+                if (maxNetworkDistance > 0.0 && !isWithinNetworkDistance(
+                        targetNetworkId, worldId, aetheryte.blockX(), aetheryte.blockY(), aetheryte.blockZ(), maxNetworkDistance)) {
+                    return RegistrationOutcome.NETWORK_TOO_FAR;
+                }
             }
-            if (maxVariationNetworks >= 0
-                    && countNetworksByOwnerAndVariation(newNetwork.ownerId(), aetheryte.variation()) >= maxVariationNetworks) {
-                return RegistrationOutcome.VARIATION_NETWORK_LIMIT_REACHED;
-            }
-            if (maxNetworkAetherytes == 0) {
-                return RegistrationOutcome.NETWORK_AETHERYTE_LIMIT_REACHED;
-            }
-            final AetheryteNetwork previousNet = indexNetworkEntry(newNetwork);
-            if (previousNet != null && !previousNet.worldId().equals(worldId)) {
-                rebuildNetworkWorldCache(previousNet.worldId());
-            }
-            if (previousNet != null && !Objects.equals(previousNet.hubAetheryteId(), newNetwork.hubAetheryteId())) {
-                rebuildNetworkHubCache(previousNet.hubAetheryteId());
-            }
-            rebuildNetworkWorldCache(worldId);
-            rebuildNetworkHubCache(newNetwork.hubAetheryteId());
-            rebuildAllNetworksCache();
-        } else {
-            final AetheryteNetwork existingNet = networksById.get(targetNetworkId);
-            if (existingNet == null || !existingNet.worldId().equals(worldId)) {
-                return RegistrationOutcome.NETWORK_NOT_FOUND;
-            }
-            final @Nullable UUID hubId = existingNet.hubAetheryteId();
-            final @Nullable Aetheryte hub = hubId != null ? byId.get(hubId) : null;
-            if (hub == null || !hub.worldId().equals(worldId) || hub.networkId() != null) {
-                return RegistrationOutcome.NETWORK_HUB_REQUIRED;
-            }
-            if (maxNetworkAetherytes >= 0 && countAetherytesInNetwork(targetNetworkId) >= maxNetworkAetherytes) {
-                return RegistrationOutcome.NETWORK_AETHERYTE_LIMIT_REACHED;
-            }
-            if (maxNetworkDistance > 0.0 && !isWithinNetworkDistance(
-                    targetNetworkId, worldId, aetheryte.blockX(), aetheryte.blockY(), aetheryte.blockZ(), maxNetworkDistance)) {
-                return RegistrationOutcome.NETWORK_TOO_FAR;
+            final Aetheryte existing = indexEntry(aetheryte);
+            updateAetheryteCachesOnPut(existing, aetheryte);
+            touchedWorlds.add(worldId);
+            touchedWorlds.add(aetheryte.worldId());
+            if (existing != null) {
+                touchedWorlds.add(existing.worldId());
             }
         }
-        final Aetheryte existing = indexEntry(aetheryte);
-        if (existing != null && !existing.worldId().equals(worldId)) {
-            rebuildWorldCache(existing.worldId());
-        }
-        rebuildWorldCache(worldId);
-        rebuildAllCache();
-        saveWorld(world);
+        persistTouchedWorlds(world, touchedWorlds);
         return RegistrationOutcome.REGISTERED;
     }
 
@@ -423,7 +502,7 @@ public final class AetheryteRegistry {
      * @param maxGlobal    maximum total Aetherytes per player ({@code < 0} for unlimited)
      * @param maxVariation maximum Aetherytes of this variation per player ({@code < 0} for unlimited)
      */
-    public synchronized RegistrationOutcome tryRegister(
+    public RegistrationOutcome tryRegister(
             final World world,
             final Aetheryte aetheryte,
             final int maxGlobal,
@@ -435,26 +514,28 @@ public final class AetheryteRegistry {
     /**
      * Atomically updates an existing Aetheryte in memory and persists the updated list to the world's PDC (#53, #57).
      */
-    public synchronized Optional<Aetheryte> update(
+    public Optional<Aetheryte> update(
             final World world,
             final UUID id,
             final UnaryOperator<Aetheryte> updater
     ) {
-        final Aetheryte existing = byId.get(id);
-        if (existing == null) {
-            return Optional.empty();
+        final Aetheryte updated;
+        final Set<UUID> touchedWorlds = new HashSet<>(3);
+        synchronized (stateLock) {
+            knownWorlds.put(world.getUID(), world);
+            final Aetheryte existing = byId.get(id);
+            if (existing == null) {
+                return Optional.empty();
+            }
+            updated = updater.apply(existing);
+            indexEntry(updated);
+            loadedWorlds.add(updated.worldId());
+            updateAetheryteCachesOnPut(existing, updated);
+            touchedWorlds.add(world.getUID());
+            touchedWorlds.add(existing.worldId());
+            touchedWorlds.add(updated.worldId());
         }
-        final Aetheryte updated = updater.apply(existing);
-        indexEntry(updated);
-        if (!existing.worldId().equals(updated.worldId())) {
-            rebuildWorldCache(existing.worldId());
-        }
-        rebuildWorldCache(updated.worldId());
-        if (!world.getUID().equals(updated.worldId())) {
-            rebuildWorldCache(world.getUID());
-        }
-        rebuildAllCache();
-        saveWorld(world);
+        persistTouchedWorlds(world, touchedWorlds);
         return Optional.of(updated);
     }
 
@@ -463,51 +544,41 @@ public final class AetheryteRegistry {
      * Hub-attached networks persist when their last child is removed; removing a Hub with zero child
      * Aetherytes also removes any empty networks attached to it.
      */
-    public synchronized Optional<Aetheryte> unregister(final World world, final UUID id) {
-        final Aetheryte removed = byId.remove(id);
-        if (removed == null) {
-            return Optional.empty();
-        }
-        removeFromIndexes(removed);
-        final UUID networkId = removed.networkId();
-        boolean networksChanged = false;
-        final Set<UUID> touchedNetWorlds = new HashSet<>();
-        if (networkId != null && countAetherytesInNetwork(networkId) == 0) {
-            final AetheryteNetwork net = networksById.get(networkId);
-            if (net != null && net.hubAetheryteId() == null) {
-                networksById.remove(networkId);
-                removeNetworkFromIndexes(net);
-                touchedNetWorlds.add(world.getUID());
-                touchedNetWorlds.add(net.worldId());
-                networksChanged = true;
+    public Optional<Aetheryte> unregister(final World world, final UUID id) {
+        final Aetheryte removed;
+        final Set<UUID> touchedWorlds = new HashSet<>(3);
+        synchronized (stateLock) {
+            knownWorlds.put(world.getUID(), world);
+            removed = byId.remove(id);
+            if (removed == null) {
+                return Optional.empty();
             }
-        } else if (networkId == null) {
-            final List<AetheryteNetwork> hosted = List.copyOf(getNetworksByHub(removed.id()));
-            for (final AetheryteNetwork net : hosted) {
-                if (countAetherytesInNetwork(net.id()) == 0) {
-                    networksById.remove(net.id());
+            removeFromIndexes(removed);
+            updateAetheryteCachesOnRemove(removed);
+            touchedWorlds.add(world.getUID());
+            touchedWorlds.add(removed.worldId());
+            final UUID networkId = removed.networkId();
+            if (networkId != null && countAetherytesInNetwork(networkId) == 0) {
+                final AetheryteNetwork net = networksById.get(networkId);
+                if (net != null && net.hubAetheryteId() == null) {
+                    networksById.remove(networkId);
                     removeNetworkFromIndexes(net);
-                    touchedNetWorlds.add(world.getUID());
-                    touchedNetWorlds.add(net.worldId());
-                    networksChanged = true;
+                    updateNetworkCachesOnRemove(net);
+                    touchedWorlds.add(net.worldId());
+                }
+            } else if (networkId == null) {
+                final List<AetheryteNetwork> hosted = List.copyOf(getNetworksByHub(removed.id()));
+                for (final AetheryteNetwork net : hosted) {
+                    if (countAetherytesInNetwork(net.id()) == 0) {
+                        networksById.remove(net.id());
+                        removeNetworkFromIndexes(net);
+                        updateNetworkCachesOnRemove(net);
+                        touchedWorlds.add(net.worldId());
+                    }
                 }
             }
-            if (networksChanged) {
-                rebuildNetworkHubCache(removed.id());
-            }
         }
-        if (networksChanged) {
-            for (final UUID netWorldId : touchedNetWorlds) {
-                rebuildNetworkWorldCache(netWorldId);
-            }
-            rebuildAllNetworksCache();
-        }
-        rebuildWorldCache(world.getUID());
-        if (!removed.worldId().equals(world.getUID())) {
-            rebuildWorldCache(removed.worldId());
-        }
-        rebuildAllCache();
-        saveWorld(world);
+        persistTouchedWorlds(world, touchedWorlds);
         return Optional.of(removed);
     }
 
@@ -515,135 +586,152 @@ public final class AetheryteRegistry {
      * Atomically unregisters a Hub Aetheryte together with all hosted {@link AetheryteNetwork}s and all child
      * Aetherytes belonging to those networks, persisting the updated world state once (#27).
      */
-    public synchronized Optional<HubCascadeRemoval> unregisterHubCascade(final World world, final UUID hubId) {
-        final Aetheryte hub = byId.remove(hubId);
-        if (hub == null) {
-            return Optional.empty();
-        }
-        removeFromIndexes(hub);
-        final List<AetheryteNetwork> hostedNetworks = List.copyOf(getNetworksByHub(hubId));
-        final Set<UUID> hostedNetIds = new HashSet<>(hostedNetworks.size());
-        for (final AetheryteNetwork net : hostedNetworks) {
-            hostedNetIds.add(net.id());
-        }
-
+    public Optional<HubCascadeRemoval> unregisterHubCascade(final World world, final UUID hubId) {
+        final HubCascadeRemoval removal;
         final Set<UUID> touchedWorlds = new HashSet<>();
-        touchedWorlds.add(world.getUID());
-        touchedWorlds.add(hub.worldId());
+        synchronized (stateLock) {
+            knownWorlds.put(world.getUID(), world);
+            final Aetheryte hub = byId.remove(hubId);
+            if (hub == null) {
+                return Optional.empty();
+            }
+            removeFromIndexes(hub);
+            final List<AetheryteNetwork> hostedNetworks = List.copyOf(getNetworksByHub(hubId));
+            final Set<UUID> hostedNetIds = new HashSet<>(hostedNetworks.size());
+            for (final AetheryteNetwork net : hostedNetworks) {
+                hostedNetIds.add(net.id());
+            }
 
-        final List<Aetheryte> removedChildren = new ArrayList<>();
-        if (!hostedNetIds.isEmpty()) {
-            for (final Aetheryte entry : List.copyOf(byId.values())) {
-                if (entry.networkId() != null && hostedNetIds.contains(entry.networkId())) {
-                    if (byId.remove(entry.id(), entry)) {
-                        removeFromIndexes(entry);
-                        removedChildren.add(entry);
-                        touchedWorlds.add(entry.worldId());
+            touchedWorlds.add(world.getUID());
+            touchedWorlds.add(hub.worldId());
+
+            final List<Aetheryte> removedChildren = new ArrayList<>();
+            if (!hostedNetIds.isEmpty()) {
+                for (final Aetheryte entry : List.copyOf(byId.values())) {
+                    if (entry.networkId() != null && hostedNetIds.contains(entry.networkId())) {
+                        if (byId.remove(entry.id(), entry)) {
+                            removeFromIndexes(entry);
+                            removedChildren.add(entry);
+                            touchedWorlds.add(entry.worldId());
+                        }
                     }
                 }
-            }
-            for (final AetheryteNetwork net : hostedNetworks) {
-                if (networksById.remove(net.id(), net)) {
-                    removeNetworkFromIndexes(net);
-                    touchedWorlds.add(net.worldId());
+                for (final AetheryteNetwork net : hostedNetworks) {
+                    if (networksById.remove(net.id(), net)) {
+                        removeNetworkFromIndexes(net);
+                        touchedWorlds.add(net.worldId());
+                    }
                 }
+                rebuildNetworkHubCache(hubId);
+                for (final UUID touchedWorldId : touchedWorlds) {
+                    rebuildWorldCache(touchedWorldId);
+                    rebuildNetworkWorldCache(touchedWorldId);
+                }
+                rebuildAllCache();
+                rebuildAllNetworksCache();
+            } else {
+                updateAetheryteCachesOnRemove(hub);
             }
-            rebuildNetworkHubCache(hubId);
+            removal = new HubCascadeRemoval(hub, hostedNetworks, List.copyOf(removedChildren));
         }
-
-        for (final UUID touchedWorldId : touchedWorlds) {
-            rebuildWorldCache(touchedWorldId);
-            rebuildNetworkWorldCache(touchedWorldId);
-        }
-        rebuildAllCache();
-        rebuildAllNetworksCache();
-        saveWorld(world);
-        return Optional.of(new HubCascadeRemoval(hub, hostedNetworks, List.copyOf(removedChildren)));
+        persistTouchedWorlds(world, touchedWorlds);
+        return Optional.of(removal);
     }
 
     /**
      * Persists all in-memory Aetherytes and networks for the given world into its {@link PersistentDataContainer}.
      */
-    public synchronized void saveWorld(final World world) {
-        final List<Aetheryte> worldEntries = getByWorld(world.getUID());
-        final PersistentDataContainer pdc = world.getPersistentDataContainer();
-        if (worldEntries.isEmpty()) {
-            pdc.remove(WORLD_AETHERYTES_KEY);
-        } else {
-            pdc.set(WORLD_AETHERYTES_KEY, LIST_TYPE, worldEntries);
+    public void saveWorld(final World world) {
+        final UUID worldId = world.getUID();
+        synchronized (saveLockFor(worldId)) {
+            dirtyWorlds.remove(worldId);
+            writeWorldPdcLocked(world);
         }
-        final List<AetheryteNetwork> worldNetworks = getNetworksByWorld(world.getUID());
-        if (worldNetworks.isEmpty()) {
-            pdc.remove(WORLD_NETWORKS_KEY);
-        } else {
-            pdc.set(WORLD_NETWORKS_KEY, NETWORK_LIST_TYPE, worldNetworks);
+    }
+
+    /**
+     * Synchronously flushes any pending coalesced PDC writes for the specified world.
+     */
+    public void flushWorld(final World world) {
+        flushWorldById(world.getUID(), world);
+    }
+
+    /**
+     * Synchronously flushes all worlds currently marked dirty, skipping any unloaded worlds safely.
+     */
+    public void flushDirtyWorlds() {
+        for (final UUID worldId : List.copyOf(dirtyWorlds)) {
+            flushWorldById(worldId, null);
         }
     }
 
     /**
      * Registers or replaces an {@link AetheryteNetwork} in memory and persists it to the world's PDC (#27).
      */
-    public synchronized void registerNetwork(final World world, final AetheryteNetwork network) {
-        loadedWorlds.add(world.getUID());
-        final AetheryteNetwork previous = indexNetworkEntry(network);
-        if (previous != null && !previous.worldId().equals(world.getUID())) {
-            rebuildNetworkWorldCache(previous.worldId());
+    public void registerNetwork(final World world, final AetheryteNetwork network) {
+        final UUID worldId = world.getUID();
+        final Set<UUID> touchedWorlds = new HashSet<>(2);
+        synchronized (stateLock) {
+            loadedWorlds.add(worldId);
+            loadedWorlds.add(network.worldId());
+            knownWorlds.put(worldId, world);
+            final AetheryteNetwork previous = indexNetworkEntry(network);
+            updateNetworkCachesOnPut(previous, network);
+            touchedWorlds.add(worldId);
+            touchedWorlds.add(network.worldId());
+            if (previous != null) {
+                touchedWorlds.add(previous.worldId());
+            }
         }
-        if (previous != null && !Objects.equals(previous.hubAetheryteId(), network.hubAetheryteId())) {
-            rebuildNetworkHubCache(previous.hubAetheryteId());
-        }
-        rebuildNetworkWorldCache(world.getUID());
-        rebuildNetworkHubCache(network.hubAetheryteId());
-        rebuildAllNetworksCache();
-        saveWorld(world);
+        persistTouchedWorlds(world, touchedWorlds);
     }
 
     /**
      * Atomically updates an existing {@link AetheryteNetwork} in memory and persists to the world's PDC (#27).
      */
-    public synchronized Optional<AetheryteNetwork> updateNetwork(
+    public Optional<AetheryteNetwork> updateNetwork(
             final World world,
             final UUID networkId,
             final UnaryOperator<AetheryteNetwork> updater
     ) {
-        final AetheryteNetwork existing = networksById.get(networkId);
-        if (existing == null) {
-            return Optional.empty();
+        final AetheryteNetwork updated;
+        final Set<UUID> touchedWorlds = new HashSet<>(3);
+        synchronized (stateLock) {
+            knownWorlds.put(world.getUID(), world);
+            final AetheryteNetwork existing = networksById.get(networkId);
+            if (existing == null) {
+                return Optional.empty();
+            }
+            updated = updater.apply(existing);
+            indexNetworkEntry(updated);
+            loadedWorlds.add(updated.worldId());
+            updateNetworkCachesOnPut(existing, updated);
+            touchedWorlds.add(world.getUID());
+            touchedWorlds.add(existing.worldId());
+            touchedWorlds.add(updated.worldId());
         }
-        final AetheryteNetwork updated = updater.apply(existing);
-        indexNetworkEntry(updated);
-        if (!existing.worldId().equals(updated.worldId())) {
-            rebuildNetworkWorldCache(existing.worldId());
-        }
-        if (!Objects.equals(existing.hubAetheryteId(), updated.hubAetheryteId())) {
-            rebuildNetworkHubCache(existing.hubAetheryteId());
-        }
-        rebuildNetworkWorldCache(updated.worldId());
-        if (!world.getUID().equals(updated.worldId())) {
-            rebuildNetworkWorldCache(world.getUID());
-        }
-        rebuildNetworkHubCache(updated.hubAetheryteId());
-        rebuildAllNetworksCache();
-        saveWorld(world);
+        persistTouchedWorlds(world, touchedWorlds);
         return Optional.of(updated);
     }
 
     /**
      * Unregisters an {@link AetheryteNetwork} from memory and updates the world's PDC (#27).
      */
-    public synchronized Optional<AetheryteNetwork> unregisterNetwork(final World world, final UUID networkId) {
-        final AetheryteNetwork removed = networksById.remove(networkId);
-        if (removed == null) {
-            return Optional.empty();
+    public Optional<AetheryteNetwork> unregisterNetwork(final World world, final UUID networkId) {
+        final AetheryteNetwork removed;
+        final Set<UUID> touchedWorlds = new HashSet<>(2);
+        synchronized (stateLock) {
+            knownWorlds.put(world.getUID(), world);
+            removed = networksById.remove(networkId);
+            if (removed == null) {
+                return Optional.empty();
+            }
+            removeNetworkFromIndexes(removed);
+            updateNetworkCachesOnRemove(removed);
+            touchedWorlds.add(world.getUID());
+            touchedWorlds.add(removed.worldId());
         }
-        removeNetworkFromIndexes(removed);
-        rebuildNetworkWorldCache(world.getUID());
-        if (!removed.worldId().equals(world.getUID())) {
-            rebuildNetworkWorldCache(removed.worldId());
-        }
-        rebuildNetworkHubCache(removed.hubAetheryteId());
-        rebuildAllNetworksCache();
-        saveWorld(world);
+        persistTouchedWorlds(world, touchedWorlds);
         return Optional.of(removed);
     }
 
@@ -923,21 +1011,28 @@ public final class AetheryteRegistry {
     /**
      * Clears the in-memory index without modifying world PDC data.
      */
-    public synchronized void clear() {
-        loadedWorlds.clear();
-        byId.clear();
-        byPos.clear();
-        byChunk.clear();
-        byWorldCache.clear();
-        ownerCounts.clear();
-        ownerVariationCounts.clear();
-        networkMemberCounts.clear();
-        networksById.clear();
-        networksByWorldCache.clear();
-        networksByHubCache.clear();
-        ownerNetworkCounts.clear();
-        allCache = List.of();
-        allNetworksCache = List.of();
+    public void clear() {
+        synchronized (stateLock) {
+            loadedWorlds.clear();
+            knownWorlds.clear();
+            dirtyWorlds.clear();
+            worldSaveLocks.clear();
+            flushScheduled.set(false);
+            byId.clear();
+            byPos.clear();
+            byChunk.clear();
+            byWorldCache.clear();
+            ownerCounts.clear();
+            ownerVariationCounts.clear();
+            networkMemberCounts.clear();
+            networksById.clear();
+            networksByWorldCache.clear();
+            networksByHubIndex.clear();
+            networksByHubCache.clear();
+            ownerNetworkCounts.clear();
+            allCache = List.of();
+            allNetworksCache = List.of();
+        }
     }
 
     private @Nullable Aetheryte indexEntry(final Aetheryte aetheryte) {
@@ -995,11 +1090,313 @@ public final class AetheryteRegistry {
             removeNetworkFromIndexes(existing);
         }
         ownerNetworkCounts.merge(network.ownerId(), 1, Integer::sum);
+        final @Nullable UUID hubId = network.hubAetheryteId();
+        if (hubId != null) {
+            networksByHubIndex.computeIfAbsent(hubId, k -> new ConcurrentHashMap<>()).put(network.id(), network);
+        }
         return existing;
     }
 
     private void removeNetworkFromIndexes(final AetheryteNetwork existing) {
         ownerNetworkCounts.computeIfPresent(existing.ownerId(), (k, count) -> count > 1 ? count - 1 : null);
+        final @Nullable UUID hubId = existing.hubAetheryteId();
+        if (hubId != null) {
+            networksByHubIndex.computeIfPresent(hubId, (k, map) -> {
+                map.remove(existing.id(), existing);
+                return map.isEmpty() ? null : map;
+            });
+        }
+    }
+
+    private void persistTouchedWorlds(final World primaryWorld, final Set<UUID> touchedWorlds) {
+        if (flushScheduler == null) {
+            final UUID primaryWorldId = primaryWorld.getUID();
+            for (final UUID worldId : touchedWorlds) {
+                if (worldId.equals(primaryWorldId)) {
+                    saveWorld(primaryWorld);
+                } else {
+                    final @Nullable World otherWorld = resolveWorld(worldId);
+                    if (otherWorld != null) {
+                        saveWorld(otherWorld);
+                    }
+                }
+            }
+            return;
+        }
+        dirtyWorlds.addAll(touchedWorlds);
+        scheduleCoalescedFlush();
+    }
+
+    private void scheduleCoalescedFlush() {
+        final @Nullable Consumer<Runnable> scheduler = this.flushScheduler;
+        if (scheduler == null) {
+            return;
+        }
+        if (flushScheduled.compareAndSet(false, true)) {
+            try {
+                scheduler.accept(this::runScheduledFlush);
+            } catch (final Throwable t) {
+                flushScheduled.set(false);
+                throw t;
+            }
+        }
+    }
+
+    private void runScheduledFlush() {
+        flushScheduled.set(false);
+        flushDirtyWorlds();
+        if (!dirtyWorlds.isEmpty()) {
+            scheduleCoalescedFlush();
+        }
+    }
+
+    private void flushWorldById(final UUID worldId, final @Nullable World explicitWorld) {
+        synchronized (saveLockFor(worldId)) {
+            if (!dirtyWorlds.remove(worldId)) {
+                return;
+            }
+            final @Nullable World target;
+            if (explicitWorld != null) {
+                target = explicitWorld;
+            } else {
+                if (!loadedWorlds.contains(worldId)) {
+                    return;
+                }
+                target = resolveWorld(worldId);
+            }
+            if (target == null) {
+                return;
+            }
+            writeWorldPdcLocked(target);
+        }
+    }
+
+    private void writeWorldPdcLocked(final World world) {
+        final UUID worldId = world.getUID();
+        final List<Aetheryte> worldEntries;
+        final List<AetheryteNetwork> worldNetworks;
+        synchronized (stateLock) {
+            worldEntries = getByWorld(worldId);
+            worldNetworks = getNetworksByWorld(worldId);
+        }
+        final PersistentDataContainer pdc = world.getPersistentDataContainer();
+        if (worldEntries.isEmpty()) {
+            pdc.remove(WORLD_AETHERYTES_KEY);
+        } else {
+            pdc.set(WORLD_AETHERYTES_KEY, LIST_TYPE, worldEntries);
+        }
+        if (worldNetworks.isEmpty()) {
+            pdc.remove(WORLD_NETWORKS_KEY);
+        } else {
+            pdc.set(WORLD_NETWORKS_KEY, NETWORK_LIST_TYPE, worldNetworks);
+        }
+    }
+
+    private Object saveLockFor(final UUID worldId) {
+        return worldSaveLocks.computeIfAbsent(worldId, k -> new Object());
+    }
+
+    private @Nullable World resolveWorld(final UUID worldId) {
+        if (worldResolver != null) {
+            return worldResolver.apply(worldId);
+        }
+        return knownWorlds.get(worldId);
+    }
+
+    private void updateAetheryteCachesOnPut(final @Nullable Aetheryte previous, final Aetheryte added) {
+        if (previous == null) {
+            final List<Aetheryte> worldList = byWorldCache.getOrDefault(added.worldId(), List.of());
+            byWorldCache.put(added.worldId(), insertSorted(worldList, added, DEFAULT_ORDER));
+            allCache = insertSorted(allCache, added, DEFAULT_ORDER);
+        } else if (previous.worldId().equals(added.worldId())) {
+            final List<Aetheryte> worldList = byWorldCache.getOrDefault(added.worldId(), List.of());
+            byWorldCache.put(added.worldId(), replaceSorted(worldList, previous, added, DEFAULT_ORDER, Aetheryte::id));
+            allCache = replaceSorted(allCache, previous, added, DEFAULT_ORDER, Aetheryte::id);
+        } else {
+            removeAetheryteFromWorldCache(previous);
+            final List<Aetheryte> newWorldList = byWorldCache.getOrDefault(added.worldId(), List.of());
+            byWorldCache.put(added.worldId(), insertSorted(newWorldList, added, DEFAULT_ORDER));
+            allCache = replaceSorted(allCache, previous, added, DEFAULT_ORDER, Aetheryte::id);
+        }
+    }
+
+    private void updateAetheryteCachesOnRemove(final Aetheryte removed) {
+        removeAetheryteFromWorldCache(removed);
+        allCache = removeSorted(allCache, removed, DEFAULT_ORDER, Aetheryte::id);
+    }
+
+    private void removeAetheryteFromWorldCache(final Aetheryte removed) {
+        final @Nullable List<Aetheryte> worldList = byWorldCache.get(removed.worldId());
+        if (worldList == null) {
+            return;
+        }
+        final List<Aetheryte> updated = removeSorted(worldList, removed, DEFAULT_ORDER, Aetheryte::id);
+        if (updated.isEmpty()) {
+            byWorldCache.remove(removed.worldId());
+        } else {
+            byWorldCache.put(removed.worldId(), updated);
+        }
+    }
+
+    private void updateNetworkCachesOnPut(final @Nullable AetheryteNetwork previous, final AetheryteNetwork added) {
+        if (previous == null) {
+            final List<AetheryteNetwork> worldList = networksByWorldCache.getOrDefault(added.worldId(), List.of());
+            networksByWorldCache.put(added.worldId(), insertSorted(worldList, added, NETWORK_ORDER));
+            final @Nullable UUID hubId = added.hubAetheryteId();
+            if (hubId != null) {
+                final List<AetheryteNetwork> hubList = networksByHubCache.getOrDefault(hubId, List.of());
+                networksByHubCache.put(hubId, insertSorted(hubList, added, NETWORK_ORDER));
+            }
+            allNetworksCache = insertSorted(allNetworksCache, added, NETWORK_ORDER);
+        } else {
+            if (previous.worldId().equals(added.worldId())) {
+                final List<AetheryteNetwork> worldList = networksByWorldCache.getOrDefault(added.worldId(), List.of());
+                networksByWorldCache.put(
+                        added.worldId(),
+                        replaceSorted(worldList, previous, added, NETWORK_ORDER, AetheryteNetwork::id)
+                );
+            } else {
+                removeNetworkFromWorldCache(previous);
+                final List<AetheryteNetwork> newWorldList = networksByWorldCache.getOrDefault(added.worldId(), List.of());
+                networksByWorldCache.put(added.worldId(), insertSorted(newWorldList, added, NETWORK_ORDER));
+            }
+            final @Nullable UUID prevHub = previous.hubAetheryteId();
+            final @Nullable UUID newHub = added.hubAetheryteId();
+            if (Objects.equals(prevHub, newHub)) {
+                if (newHub != null) {
+                    final List<AetheryteNetwork> hubList = networksByHubCache.getOrDefault(newHub, List.of());
+                    networksByHubCache.put(
+                            newHub,
+                            replaceSorted(hubList, previous, added, NETWORK_ORDER, AetheryteNetwork::id)
+                    );
+                }
+            } else {
+                if (prevHub != null) {
+                    removeNetworkFromHubCache(previous, prevHub);
+                }
+                if (newHub != null) {
+                    final List<AetheryteNetwork> hubList = networksByHubCache.getOrDefault(newHub, List.of());
+                    networksByHubCache.put(newHub, insertSorted(hubList, added, NETWORK_ORDER));
+                }
+            }
+            allNetworksCache = replaceSorted(allNetworksCache, previous, added, NETWORK_ORDER, AetheryteNetwork::id);
+        }
+    }
+
+    private void updateNetworkCachesOnRemove(final AetheryteNetwork removed) {
+        removeNetworkFromWorldCache(removed);
+        final @Nullable UUID hubId = removed.hubAetheryteId();
+        if (hubId != null) {
+            removeNetworkFromHubCache(removed, hubId);
+        }
+        allNetworksCache = removeSorted(allNetworksCache, removed, NETWORK_ORDER, AetheryteNetwork::id);
+    }
+
+    private void removeNetworkFromWorldCache(final AetheryteNetwork removed) {
+        final @Nullable List<AetheryteNetwork> worldList = networksByWorldCache.get(removed.worldId());
+        if (worldList == null) {
+            return;
+        }
+        final List<AetheryteNetwork> updated = removeSorted(worldList, removed, NETWORK_ORDER, AetheryteNetwork::id);
+        if (updated.isEmpty()) {
+            networksByWorldCache.remove(removed.worldId());
+        } else {
+            networksByWorldCache.put(removed.worldId(), updated);
+        }
+    }
+
+    private void removeNetworkFromHubCache(final AetheryteNetwork removed, final UUID hubId) {
+        final @Nullable List<AetheryteNetwork> hubList = networksByHubCache.get(hubId);
+        if (hubList == null) {
+            return;
+        }
+        final List<AetheryteNetwork> updated = removeSorted(hubList, removed, NETWORK_ORDER, AetheryteNetwork::id);
+        if (updated.isEmpty()) {
+            networksByHubCache.remove(hubId);
+        } else {
+            networksByHubCache.put(hubId, updated);
+        }
+    }
+
+    private static <T> List<T> insertSorted(
+            final List<T> current,
+            final T item,
+            final Comparator<T> comparator
+    ) {
+        if (current.isEmpty()) {
+            return List.of(item);
+        }
+        final int idx = Collections.binarySearch(current, item, comparator);
+        final int insertPos = idx >= 0 ? idx : -(idx + 1);
+        final List<T> next = new ArrayList<>(current.size() + 1);
+        next.addAll(current.subList(0, insertPos));
+        next.add(item);
+        next.addAll(current.subList(insertPos, current.size()));
+        return List.copyOf(next);
+    }
+
+    private static <T> List<T> removeSorted(
+            final List<T> current,
+            final T item,
+            final Comparator<T> comparator,
+            final Function<T, UUID> idExtractor
+    ) {
+        if (current.isEmpty()) {
+            return List.of();
+        }
+        int idx = Collections.binarySearch(current, item, comparator);
+        final UUID targetId = idExtractor.apply(item);
+        if (idx < 0 || !idExtractor.apply(current.get(idx)).equals(targetId)) {
+            idx = -1;
+            for (int i = 0; i < current.size(); i++) {
+                if (idExtractor.apply(current.get(i)).equals(targetId)) {
+                    idx = i;
+                    break;
+                }
+            }
+            if (idx < 0) {
+                return current;
+            }
+        }
+        if (current.size() == 1) {
+            return List.of();
+        }
+        final List<T> next = new ArrayList<>(current.size() - 1);
+        next.addAll(current.subList(0, idx));
+        next.addAll(current.subList(idx + 1, current.size()));
+        return List.copyOf(next);
+    }
+
+    private static <T> List<T> replaceSorted(
+            final List<T> current,
+            final T previous,
+            final T updated,
+            final Comparator<T> comparator,
+            final Function<T, UUID> idExtractor
+    ) {
+        if (current.isEmpty()) {
+            return List.of(updated);
+        }
+        int oldIdx = Collections.binarySearch(current, previous, comparator);
+        final UUID targetId = idExtractor.apply(previous);
+        if (oldIdx < 0 || !idExtractor.apply(current.get(oldIdx)).equals(targetId)) {
+            oldIdx = -1;
+            for (int i = 0; i < current.size(); i++) {
+                if (idExtractor.apply(current.get(i)).equals(targetId)) {
+                    oldIdx = i;
+                    break;
+                }
+            }
+        }
+        if (oldIdx < 0) {
+            return insertSorted(current, updated, comparator);
+        }
+        final List<T> mutable = new ArrayList<>(current);
+        mutable.remove(oldIdx);
+        final int idx = Collections.binarySearch(mutable, updated, comparator);
+        final int insertPos = idx >= 0 ? idx : -(idx + 1);
+        mutable.add(insertPos, updated);
+        return List.copyOf(mutable);
     }
 
     private void rebuildNetworkWorldCache(final UUID worldId) {
@@ -1018,15 +1415,15 @@ public final class AetheryteRegistry {
         if (hubId == null) {
             return;
         }
-        final List<AetheryteNetwork> sorted = networksById.values().stream()
-                .filter(n -> hubId.equals(n.hubAetheryteId()))
+        final @Nullable Map<UUID, AetheryteNetwork> hubNetworks = networksByHubIndex.get(hubId);
+        if (hubNetworks == null || hubNetworks.isEmpty()) {
+            networksByHubCache.remove(hubId);
+            return;
+        }
+        final List<AetheryteNetwork> sorted = hubNetworks.values().stream()
                 .sorted(NETWORK_ORDER)
                 .toList();
-        if (sorted.isEmpty()) {
-            networksByHubCache.remove(hubId);
-        } else {
-            networksByHubCache.put(hubId, sorted);
-        }
+        networksByHubCache.put(hubId, sorted);
     }
 
     private void rebuildAllNetworksCache() {

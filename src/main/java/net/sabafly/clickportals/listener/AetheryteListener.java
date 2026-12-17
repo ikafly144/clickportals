@@ -190,11 +190,13 @@ public final class AetheryteListener implements Listener {
      */
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onWorldUnload(final WorldUnloadEvent event) {
-        for (final Aetheryte aetheryte : registry.getByWorld(event.getWorld().getUID())) {
+        final World world = event.getWorld();
+        for (final Aetheryte aetheryte : registry.getByWorld(world.getUID())) {
             service.modelService().unregisterAetheryte(aetheryte.id());
         }
-        hologramService.unloadWorld(event.getWorld().getUID());
-        registry.unloadWorld(event.getWorld().getUID());
+        hologramService.unloadWorld(world.getUID());
+        registry.flushWorld(world);
+        registry.unloadWorld(world.getUID());
     }
 
     /**
