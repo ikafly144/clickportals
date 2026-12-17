@@ -30,6 +30,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -38,7 +39,6 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
-import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.event.ClickCallback;
@@ -423,60 +423,66 @@ public final class AetheryteDialogFactory {
             final List<Aetheryte> allAetherytes
     ) {
         final Map<UUID, Boolean> worldRouteCache = new HashMap<>();
-        final Map<UUID, Boolean> selectableCache = new HashMap<>();
-        final Predicate<Aetheryte> selectable = dest -> {
-            final Boolean cached = selectableCache.get(dest.id());
-            if (cached != null) {
-                return cached;
-            }
-            final boolean result = isDestinationSelectable(player, current, dest, worldRouteCache);
-            selectableCache.put(dest.id(), result);
-            return result;
-        };
         final Set<UUID> favorites = service.getFavorites(player);
 
         final List<AetheryteNetwork> hostedNetworks = current.networkId() == null
                 ? service.registry().getNetworksByHub(current.id())
                 : List.of();
         final Set<UUID> excludedNetworkIds = extractNetworkIds(hostedNetworks);
-        final List<NetworkGroup> networkGroups = hostedNetworks.isEmpty()
-                ? List.of()
-                : WarpDestinationQuery.groupHostedNetworks(
-                        current,
-                        allAetherytes,
-                        hostedNetworks,
-                        selectable
-                );
-        final List<WorldGroup> worldGroups = WarpDestinationQuery.groupReachableWorlds(
-                current,
-                allAetherytes,
-                selectable,
-                AetheryteDialogFactory::resolveWorldEnvironment,
-                service::resolveDimensionPlainName,
-                excludedNetworkIds
-        );
-
-        int normalReachableCount = 0;
-        for (final WorldGroup group : worldGroups) {
-            normalReachableCount += group.destinationCount();
-        }
-        int networkReachableCount = 0;
-        for (final NetworkGroup group : networkGroups) {
-            networkReachableCount += group.destinationCount();
-        }
-        final int totalReachableCount = normalReachableCount + networkReachableCount;
-        int reachableFavoritesCount = 0;
-        final List<Aetheryte> reachableDestinations = totalReachableCount > 0 ? new ArrayList<>(totalReachableCount) : List.of();
-        if (totalReachableCount > 0) {
-            for (final Aetheryte dest : allAetherytes) {
-                if (!dest.id().equals(current.id()) && selectable.test(dest)) {
-                    reachableDestinations.add(dest);
-                    if (favorites.contains(dest.id())) {
-                        reachableFavoritesCount++;
-                    }
+        final Map<UUID, AetheryteNetwork> networksById = hostedNetworks.isEmpty()
+                ? Map.of()
+                : new LinkedHashMap<>(hostedNetworks.size());
+        if (!hostedNetworks.isEmpty()) {
+            for (final AetheryteNetwork net : hostedNetworks) {
+                if (current.id().equals(net.hubAetheryteId())) {
+                    networksById.put(net.id(), net);
                 }
             }
         }
+
+        final Map<UUID, Integer> countsByNetwork = networksById.isEmpty() ? Map.of() : new LinkedHashMap<>();
+        final Map<UUID, String> namesByWorld = new LinkedHashMap<>();
+        final Map<UUID, Integer> countsByWorld = new LinkedHashMap<>();
+        final List<Aetheryte> reachableDestinations = new ArrayList<>();
+        int reachableFavoritesCount = 0;
+        int normalReachableCount = 0;
+        int networkReachableCount = 0;
+
+        for (final Aetheryte dest : allAetherytes) {
+            if (dest.id().equals(current.id())) {
+                continue;
+            }
+            if (!isDestinationSelectable(player, current, dest, worldRouteCache)) {
+                continue;
+            }
+            reachableDestinations.add(dest);
+            if (favorites.contains(dest.id())) {
+                reachableFavoritesCount++;
+            }
+            final @Nullable UUID destNetId = dest.networkId();
+            if (destNetId != null && excludedNetworkIds.contains(destNetId)) {
+                if (networksById.containsKey(destNetId)) {
+                    countsByNetwork.merge(destNetId, 1, Integer::sum);
+                    networkReachableCount++;
+                }
+            } else {
+                namesByWorld.putIfAbsent(dest.worldId(), dest.worldName());
+                countsByWorld.merge(dest.worldId(), 1, Integer::sum);
+                normalReachableCount++;
+            }
+        }
+
+        final List<NetworkGroup> networkGroups = networksById.isEmpty()
+                ? List.of()
+                : WarpDestinationQuery.buildNetworkGroups(networksById, countsByNetwork);
+        final List<WorldGroup> worldGroups = WarpDestinationQuery.buildWorldGroups(
+                current,
+                namesByWorld,
+                countsByWorld,
+                AetheryteDialogFactory::resolveWorldEnvironment,
+                service::resolveDimensionPlainName
+        );
+        final int totalReachableCount = normalReachableCount + networkReachableCount;
         return new RootMenuPlan(
                 networkGroups,
                 worldGroups,
@@ -577,7 +583,16 @@ public final class AetheryteDialogFactory {
             final WarpDialogState state,
             final List<Aetheryte> allAetherytes
     ) {
-        final Map<UUID, String> ownerNameCache = new HashMap<>();
+        return queryDestinationCandidates(player, current, state, allAetherytes, new HashMap<>());
+    }
+
+    private List<Candidate> queryDestinationCandidates(
+            final Player player,
+            final Aetheryte current,
+            final WarpDialogState state,
+            final List<Aetheryte> allAetherytes,
+            final Map<UUID, String> ownerNameCache
+    ) {
         final Map<UUID, Boolean> worldRouteCache = new HashMap<>();
         final Set<UUID> favorites = service.getFavorites(player);
         final Set<UUID> excludedNetworkIds = current.networkId() == null
@@ -597,16 +612,33 @@ public final class AetheryteDialogFactory {
         );
     }
 
+    List<Aetheryte> resolveScopedAetherytes(final WarpDialogState state) {
+        return switch (state.mode()) {
+            case WORLD -> state.targetWorldId() != null
+                    ? service.registry().getByWorld(state.targetWorldId())
+                    : List.of();
+            case NETWORK -> state.targetNetworkId() != null
+                    ? service.registry().getChildAetherytesInNetwork(state.targetNetworkId())
+                    : List.of();
+            default -> service.registry().getAll();
+        };
+    }
+
     private void showDestinationList(final Player player, final Aetheryte current, final WarpDialogState state) {
-        final List<Aetheryte> allAetherytes = service.registry().getAll();
-        final List<Candidate> candidates = queryDestinationCandidates(player, current, state, allAetherytes);
-        final PageSlice<Candidate> slice = WarpDestinationQuery.paginate(
+        final List<Aetheryte> scopedAetherytes = resolveScopedAetherytes(state);
+        final Map<UUID, String> ownerNameCache = new HashMap<>();
+        final List<Candidate> candidates = queryDestinationCandidates(player, current, state, scopedAetherytes, ownerNameCache);
+        final PageSlice<Candidate> rawSlice = WarpDestinationQuery.paginate(
                 candidates,
                 state.page(),
                 WarpDestinationQuery.DEFAULT_PAGE_SIZE
         );
+        final PageSlice<Candidate> slice = WarpDestinationQuery.resolvePageOwnerNames(
+                rawSlice,
+                dest -> service.resolveOwnerName(dest, player, ownerNameCache)
+        );
 
-        final Component scopeLabel = resolveScopeLabel(player, state, allAetherytes);
+        final Component scopeLabel = resolveScopeLabel(player, state, scopedAetherytes);
         Component body = messages.warpListHeader(
                 player,
                 scopeLabel,

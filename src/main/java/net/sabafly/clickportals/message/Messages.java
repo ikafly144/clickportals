@@ -33,6 +33,7 @@ import net.kyori.adventure.text.format.Style;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import net.kyori.adventure.text.minimessage.tag.resolver.Placeholder;
 import net.kyori.adventure.text.minimessage.tag.resolver.TagResolver;
+import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import net.sabafly.clickportals.aetheryte.Aetheryte;
 import net.sabafly.clickportals.aetheryte.AetheryteNetwork;
 import net.sabafly.clickportals.aetheryte.AetheryteVisibility;
@@ -81,6 +82,22 @@ public final class Messages {
             }
             return Component.text("", style).append(value);
         }
+
+        Component renderDestination(final String name, final String ownerName, final Component costDisplay) {
+            if (index == 0) {
+                return style.isEmpty() ? Component.text(name) : Component.text(name, style);
+            }
+            if (index == 1) {
+                return style.isEmpty() ? Component.text(ownerName) : Component.text(ownerName, style);
+            }
+            if (style.isEmpty()) {
+                return costDisplay;
+            }
+            if (costDisplay instanceof TextComponent text && text.style().isEmpty() && text.children().isEmpty()) {
+                return Component.text(text.content(), style);
+            }
+            return Component.text("", style).append(costDisplay);
+        }
     }
 
     private record GroupNode(Component shellWithoutChildren, List<CompiledNode> children) implements CompiledNode {
@@ -89,6 +106,22 @@ public final class Messages {
             final List<Component> rendered = new ArrayList<>(children.size());
             for (final CompiledNode child : children) {
                 rendered.add(child.render(args));
+            }
+            return shellWithoutChildren.children(rendered);
+        }
+
+        Component renderDestination(final String name, final String ownerName, final Component costDisplay) {
+            final int size = children.size();
+            final List<Component> rendered = new ArrayList<>(size);
+            for (int i = 0; i < size; i++) {
+                final CompiledNode child = children.get(i);
+                if (child instanceof StaticNode staticNode) {
+                    rendered.add(staticNode.component());
+                } else if (child instanceof SlotNode slotNode) {
+                    rendered.add(slotNode.renderDestination(name, ownerName, costDisplay));
+                } else if (child instanceof GroupNode groupNode) {
+                    rendered.add(groupNode.renderDestination(name, ownerName, costDisplay));
+                }
             }
             return shellWithoutChildren.children(rendered);
         }
@@ -103,7 +136,10 @@ public final class Messages {
             Component prefixComponent,
             TagResolver prefixResolver,
             Map<MessageKey, Component> staticCache,
-            Map<TemplateCacheKey, CompiledTemplate> compiledTemplates
+            Map<MessageKey, CompiledTemplate> amountTemplates,
+            Map<MessageKey, CompiledTemplate> destinationLabelTemplates,
+            String unknownOwnerPlain,
+            String freeCostPlain
     ) {
     }
 
@@ -168,12 +204,21 @@ public final class Messages {
             final String prefixTemplate = lookupString(bundles, defaultLocale, bundle, MessageKey.PREFIX);
             final Component prefixComponent = MINI_MESSAGE.deserialize(prefixTemplate);
             final TagResolver prefixResolver = Placeholder.component("prefix", prefixComponent);
+            final String unknownOwnerTemplate = lookupString(bundles, defaultLocale, bundle, MessageKey.DIALOG_WARP_UNKNOWN_OWNER);
+            final Component unknownOwnerComponent = MINI_MESSAGE.deserialize(unknownOwnerTemplate, prefixResolver);
+            final String unknownOwnerPlain = PlainTextComponentSerializer.plainText().serialize(unknownOwnerComponent);
+            final String freeCostTemplate = lookupString(bundles, defaultLocale, bundle, MessageKey.COST_FREE);
+            final Component freeCostComponent = MINI_MESSAGE.deserialize(freeCostTemplate, prefixResolver);
+            final String freeCostPlain = PlainTextComponentSerializer.plainText().serialize(freeCostComponent);
             return new CachedBundle(
                     bundle,
                     prefixComponent,
                     prefixResolver,
                     new ConcurrentHashMap<>(),
-                    new ConcurrentHashMap<>()
+                    new ConcurrentHashMap<>(),
+                    new ConcurrentHashMap<>(),
+                    unknownOwnerPlain,
+                    freeCostPlain
             );
         }
     }
@@ -282,6 +327,34 @@ public final class Messages {
     }
 
     /**
+     * Returns the cached plain-text localized unknown-owner label for {@code viewer}.
+     */
+    public String unknownOwnerPlain(final CommandSender viewer) {
+        return unknownOwnerPlain(locale(viewer));
+    }
+
+    /**
+     * Returns the cached plain-text localized unknown-owner label for {@code locale}.
+     */
+    public String unknownOwnerPlain(final Locale locale) {
+        return resolveCachedBundle(this.state, locale).unknownOwnerPlain();
+    }
+
+    /**
+     * Returns the cached plain-text localized free-cost label for {@code viewer}.
+     */
+    public String freeCostPlain(final CommandSender viewer) {
+        return freeCostPlain(locale(viewer));
+    }
+
+    /**
+     * Returns the cached plain-text localized free-cost label for {@code locale}.
+     */
+    public String freeCostPlain(final Locale locale) {
+        return resolveCachedBundle(this.state, locale).freeCostPlain();
+    }
+
+    /**
      * Renders a single-line cost amount placeholder ({@code <amount>}) using a pre-compiled template cache (#20).
      */
     public Component renderAmountPlaceholder(
@@ -289,30 +362,24 @@ public final class Messages {
             final MessageKey key,
             final String amount
     ) {
-        return renderWithPlaceholders(locale, key, ARG_AMOUNT, Component.text(amount));
-    }
-
-    private Component renderWithPlaceholders(
-            final Locale locale,
-            final MessageKey key,
-            final List<String> argNames,
-            final Component... args
-    ) {
         final State current = this.state;
         final CachedBundle cached = resolveCachedBundle(current, locale);
-        final CompiledTemplate template = cached.compiledTemplates().computeIfAbsent(
-                new TemplateCacheKey(key, argNames),
-                cacheKey -> compileTemplate(current, cached, cacheKey)
-        );
+        CompiledTemplate template = cached.amountTemplates().get(key);
+        if (template == null) {
+            template = cached.amountTemplates().computeIfAbsent(
+                    key,
+                    k -> compileTemplate(current, cached, new TemplateCacheKey(k, ARG_AMOUNT))
+            );
+        }
         final CompiledNode root = template.root();
+        if (root instanceof SlotNode slot) {
+            return slot.style().isEmpty() ? Component.text(amount) : Component.text(amount, slot.style());
+        }
+        final Component amountComponent = Component.text(amount);
         if (root != null) {
-            return root.render(args);
+            return root.render(new Component[]{amountComponent});
         }
-        final TagResolver[] resolvers = new TagResolver[argNames.size()];
-        for (int i = 0; i < argNames.size(); i++) {
-            resolvers[i] = Placeholder.component(argNames.get(i), args[i]);
-        }
-        return renderSingle(current, cached, key, resolvers);
+        return renderSingle(current, cached, key, Placeholder.component("amount", amountComponent));
     }
 
     private static CompiledTemplate compileTemplate(
@@ -479,6 +546,19 @@ public final class Messages {
      * arbitrary unregistered client locales.
      */
     private static CachedBundle resolveCachedBundle(final State current, final Locale requested) {
+        final CachedBundle direct = current.cachedBundles().get(requested);
+        if (direct != null) {
+            return direct;
+        }
+        if (requested.getCountry().isEmpty()) {
+            final String directLang = requested.getLanguage();
+            if (!directLang.isEmpty()) {
+                final CachedBundle byDirectLang = current.cachedByLanguage().get(directLang);
+                if (byDirectLang != null) {
+                    return byDirectLang;
+                }
+            }
+        }
         final Locale normalized = LanguageLoader.normalizeLocale(requested);
         // 1. Exact match (language + country)
         final CachedBundle exact = current.cachedBundles().get(normalized);
@@ -775,7 +855,7 @@ public final class Messages {
             final Aetheryte destination,
             final Component costDisplay
     ) {
-        return warpDestinationLabel(locale, destination, fallbackOwnerName(locale, destination), costDisplay, false);
+        return renderWarpDestinationLabel(locale, MessageKey.DIALOG_WARP_DESTINATION_AVAILABLE, destination, destination.ownerName(), costDisplay, false);
     }
 
     /**
@@ -835,7 +915,7 @@ public final class Messages {
             final Aetheryte destination,
             final Component costDisplay
     ) {
-        return warpDestinationUnavailableLabel(locale, destination, fallbackOwnerName(locale, destination), costDisplay, false);
+        return renderWarpDestinationLabel(locale, MessageKey.DIALOG_WARP_DESTINATION_UNAVAILABLE, destination, destination.ownerName(), costDisplay, false);
     }
 
     /**
@@ -880,18 +960,38 @@ public final class Messages {
             final Locale locale,
             final MessageKey key,
             final Aetheryte destination,
-            final String ownerName,
+            final @Nullable String ownerName,
             final Component costDisplay,
             final boolean favorite
     ) {
-        final Component base = renderWithPlaceholders(
-                locale,
-                key,
-                ARG_NAME_OWNER_COST,
-                Component.text(destination.name()),
-                Component.text(ownerName),
-                costDisplay
-        );
+        final State current = this.state;
+        final CachedBundle cached = resolveCachedBundle(current, locale);
+        final String effectiveOwner = ownerName != null ? ownerName : cached.unknownOwnerPlain();
+        CompiledTemplate template = cached.destinationLabelTemplates().get(key);
+        if (template == null) {
+            template = cached.destinationLabelTemplates().computeIfAbsent(
+                    key,
+                    k -> compileTemplate(current, cached, new TemplateCacheKey(k, ARG_NAME_OWNER_COST))
+            );
+        }
+        final Component base;
+        final CompiledNode root = template.root();
+        if (root instanceof GroupNode groupNode) {
+            base = groupNode.renderDestination(destination.name(), effectiveOwner, costDisplay);
+        } else if (root instanceof SlotNode slotNode) {
+            base = slotNode.renderDestination(destination.name(), effectiveOwner, costDisplay);
+        } else if (root != null) {
+            base = root.render(new Component[]{Component.text(destination.name()), Component.text(effectiveOwner), costDisplay});
+        } else {
+            base = renderSingle(
+                    current,
+                    cached,
+                    key,
+                    Placeholder.component("name", Component.text(destination.name())),
+                    Placeholder.component("owner", Component.text(effectiveOwner)),
+                    Placeholder.component("cost", costDisplay)
+            );
+        }
         return favorite ? get(locale, MessageKey.DIALOG_WARP_FAVORITE_BADGE).append(base) : base;
     }
 
@@ -989,8 +1089,7 @@ public final class Messages {
         if (aetheryte.ownerName() != null) {
             return aetheryte.ownerName();
         }
-        return net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText()
-                .serialize(get(locale, MessageKey.DIALOG_WARP_UNKNOWN_OWNER));
+        return unknownOwnerPlain(locale);
     }
 
     /**

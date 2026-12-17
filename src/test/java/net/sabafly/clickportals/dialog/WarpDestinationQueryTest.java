@@ -25,6 +25,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import net.sabafly.clickportals.aetheryte.Aetheryte;
 import net.sabafly.clickportals.aetheryte.AetheryteNetwork;
@@ -388,6 +389,76 @@ class WarpDestinationQueryTest {
                 a -> "Alice", Function.identity(), excluded
         );
         assertThat(allCandidates).extracting(c -> c.aetheryte().name()).containsExactly("TownGate");
+    }
+
+    @Test
+    void queryCandidatesSkipsOwnerNameResolverUnlessSearchingOrSortingByOwner() {
+        final UUID aliceId = UUID.randomUUID();
+        final UUID bobId = UUID.randomUUID();
+        final Aetheryte current = aetheryte("Origin", OVERWORLD_ID, "world", 0, 64, 0, aliceId, "Alice", 100L);
+        final Aetheryte destA = aetheryte("Alpha", OVERWORLD_ID, "world", 50, 64, 0, bobId, "Bob", 300L);
+        final Aetheryte destB = aetheryte("Beta", OVERWORLD_ID, "world", 10, 64, 0, aliceId, "Alice", 200L);
+        final Aetheryte destC = aetheryte("Gamma", NETHER_ID, "world_nether", 5, 64, 0, bobId, "Bob", 400L);
+        final List<Aetheryte> all = List.of(current, destA, destB, destC);
+
+        final AtomicInteger resolverCalls = new AtomicInteger();
+        final Function<Aetheryte, String> countingResolver = a -> {
+            resolverCalls.incrementAndGet();
+            return Objects.requireNonNullElse(a.ownerName(), "Unknown");
+        };
+
+        for (final WarpSortOrder order : List.of(WarpSortOrder.DISTANCE, WarpSortOrder.NAME, WarpSortOrder.CREATED)) {
+            resolverCalls.set(0);
+            final List<WarpDestinationQuery.Candidate> candidates = WarpDestinationQuery.queryCandidates(
+                    current,
+                    aliceId,
+                    all,
+                    WarpDialogState.root(order).toAll(),
+                    Set.of(),
+                    dest -> true,
+                    countingResolver
+            );
+            assertThat(candidates).hasSize(3);
+            assertThat(resolverCalls.get())
+                    .as("ownerNameResolver should be skipped for sort order %s without search query", order)
+                    .isZero();
+
+            // Paginating to 2 items and resolving page owner names only resolves the active slice
+            final WarpDestinationQuery.PageSlice<WarpDestinationQuery.Candidate> rawSlice =
+                    WarpDestinationQuery.paginate(candidates, 0, 2);
+            final WarpDestinationQuery.PageSlice<WarpDestinationQuery.Candidate> resolvedSlice =
+                    WarpDestinationQuery.resolvePageOwnerNames(rawSlice, countingResolver);
+            assertThat(resolverCalls.get()).isEqualTo(2);
+            assertThat(resolvedSlice.items()).allSatisfy(c -> assertThat(c.ownerName()).isNotBlank());
+        }
+
+        // Sorting by OWNER requires eager ownerName resolution
+        resolverCalls.set(0);
+        final List<WarpDestinationQuery.Candidate> byOwner = WarpDestinationQuery.queryCandidates(
+                current,
+                aliceId,
+                all,
+                WarpDialogState.root(WarpSortOrder.OWNER).toAll(),
+                Set.of(),
+                dest -> true,
+                countingResolver
+        );
+        assertThat(byOwner).extracting(c -> c.aetheryte().name()).containsExactly("Beta", "Alpha", "Gamma");
+        assertThat(resolverCalls.get()).isEqualTo(3);
+
+        // Active search query requires eager ownerName resolution even when sorting by NAME
+        resolverCalls.set(0);
+        final List<WarpDestinationQuery.Candidate> searched = WarpDestinationQuery.queryCandidates(
+                current,
+                aliceId,
+                all,
+                WarpDialogState.root(WarpSortOrder.NAME).toAll().withSearchQuery("bob"),
+                Set.of(),
+                dest -> true,
+                countingResolver
+        );
+        assertThat(searched).extracting(c -> c.aetheryte().name()).containsExactly("Alpha", "Gamma");
+        assertThat(resolverCalls.get()).isEqualTo(3);
     }
 
     private static Aetheryte aetheryte(

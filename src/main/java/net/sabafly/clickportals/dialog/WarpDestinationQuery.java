@@ -186,6 +186,13 @@ public final class WarpDestinationQuery {
                 countsByNetwork.merge(destNetId, 1, Integer::sum);
             }
         }
+        return buildNetworkGroups(networksById, countsByNetwork);
+    }
+
+    static List<NetworkGroup> buildNetworkGroups(
+            final Map<UUID, AetheryteNetwork> networksById,
+            final Map<UUID, Integer> countsByNetwork
+    ) {
         if (countsByNetwork.isEmpty()) {
             return List.of();
         }
@@ -252,6 +259,19 @@ public final class WarpDestinationQuery {
             countsByWorld.merge(dest.worldId(), 1, Integer::sum);
         }
 
+        return buildWorldGroups(current, namesByWorld, countsByWorld, environmentLookup, worldDisplayNameResolver);
+    }
+
+    static List<WorldGroup> buildWorldGroups(
+            final Aetheryte current,
+            final Map<UUID, String> namesByWorld,
+            final Map<UUID, Integer> countsByWorld,
+            final Function<UUID, World.@Nullable Environment> environmentLookup,
+            final Function<String, String> worldDisplayNameResolver
+    ) {
+        if (countsByWorld.isEmpty()) {
+            return List.of();
+        }
         final List<WorldGroup> groups = new ArrayList<>(countsByWorld.size());
         for (final Map.Entry<UUID, Integer> entry : countsByWorld.entrySet()) {
             final UUID worldId = entry.getKey();
@@ -348,6 +368,7 @@ public final class WarpDestinationQuery {
     ) {
         final String normalizedQuery = state.searchQuery().toLowerCase(Locale.ROOT);
         final boolean hasQuery = !normalizedQuery.isEmpty();
+        final boolean needsOwnerName = hasQuery || state.sortOrder() == WarpSortOrder.OWNER;
         final boolean includeWorldInSearch = state.mode() != WarpDialogState.ViewMode.WORLD
                 && state.mode() != WarpDialogState.ViewMode.NETWORK;
 
@@ -376,7 +397,7 @@ public final class WarpDestinationQuery {
                 continue;
             }
 
-            final String ownerName = ownerNameResolver.apply(dest);
+            final String ownerName = needsOwnerName ? ownerNameResolver.apply(dest) : "";
             if (hasQuery && !matchesSearch(dest, ownerName, normalizedQuery, includeWorldInSearch, worldDisplayNameResolver)) {
                 continue;
             }
@@ -391,6 +412,43 @@ public final class WarpDestinationQuery {
 
         filtered.sort(comparatorFor(state.sortOrder(), viewerId));
         return List.copyOf(filtered);
+    }
+
+    /**
+     * Resolves deferred {@link Candidate#ownerName()} entries on the active paginated slice.
+     */
+    public static PageSlice<Candidate> resolvePageOwnerNames(
+            final PageSlice<Candidate> slice,
+            final Function<Aetheryte, String> ownerNameResolver
+    ) {
+        final List<Candidate> items = slice.items();
+        if (items.isEmpty()) {
+            return slice;
+        }
+        boolean anyUnresolved = false;
+        for (final Candidate item : items) {
+            if (item.ownerName().isEmpty()) {
+                anyUnresolved = true;
+                break;
+            }
+        }
+        if (!anyUnresolved) {
+            return slice;
+        }
+        final List<Candidate> resolved = new ArrayList<>(items.size());
+        for (final Candidate item : items) {
+            if (item.ownerName().isEmpty()) {
+                resolved.add(new Candidate(
+                        item.aetheryte(),
+                        ownerNameResolver.apply(item.aetheryte()),
+                        item.favorite(),
+                        item.sameWorldDistance()
+                ));
+            } else {
+                resolved.add(item);
+            }
+        }
+        return new PageSlice<>(List.copyOf(resolved), slice.page(), slice.totalPages(), slice.totalItems());
     }
 
     private static boolean matchesSearch(

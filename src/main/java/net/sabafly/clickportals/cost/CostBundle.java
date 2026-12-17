@@ -86,16 +86,57 @@ public final class CostBundle {
         }
     }
 
+    public static final int VAR_BLOCK_DISTANCE = 1 << 0;
+    public static final int VAR_HORIZONTAL_DISTANCE = 1 << 1;
+    public static final int VAR_CHUNK_DISTANCE = 1 << 2;
+    public static final int VAR_DY = 1 << 3;
+    public static final int VAR_CROSS_DIMENSION = 1 << 4;
+    public static final int VAR_HOPS = 1 << 5;
+    public static final int VAR_AMOUNT = 1 << 6;
+    public static final int VAR_PET_COUNT = 1 << 7;
+    public static final int VAR_ALL_CONTEXT = 0xFF;
+
     private final List<CostEntry> entries;
     private final List<Expression> compiledExpressions;
+    private final int contextVariableMask;
 
     public CostBundle(final List<CostEntry> entries) {
         this.entries = List.copyOf(entries);
         final List<Expression> compiled = new ArrayList<>(entries.size());
+        int mask = 0;
         for (final CostEntry entry : entries) {
-            compiled.add(entry.compile());
+            final Expression expr = entry.compile();
+            compiled.add(expr);
+            final java.util.Set<String> refs = expr.referencedVariables();
+            if (refs.isEmpty()) {
+                // Unknown or constant expression; keep mask as-is if constant, else populate all if un-tracked
+                if (!Objects.equals(expr, Expression.ZERO) && !Objects.equals(expr, Expression.INVALID)) {
+                    mask |= VAR_ALL_CONTEXT;
+                }
+            } else {
+                for (final String ref : refs) {
+                    switch (ref) {
+                        case "block_distance" -> mask |= VAR_BLOCK_DISTANCE;
+                        case "horizontal_distance" -> mask |= VAR_HORIZONTAL_DISTANCE;
+                        case "chunk_distance" -> mask |= VAR_CHUNK_DISTANCE;
+                        case "dy" -> mask |= VAR_DY;
+                        case "cross_dimension" -> mask |= VAR_CROSS_DIMENSION;
+                        case "hops" -> mask |= VAR_HOPS;
+                        case "amount", "dimension_cost" -> mask |= VAR_AMOUNT;
+                        case "pet_count" -> mask |= VAR_PET_COUNT;
+                        default -> {
+                            // Player resource variable or custom variable
+                        }
+                    }
+                }
+            }
         }
         this.compiledExpressions = List.copyOf(compiled);
+        this.contextVariableMask = mask;
+    }
+
+    public int contextVariableMask() {
+        return contextVariableMask;
     }
 
     public List<CostEntry> entries() {
@@ -198,6 +239,35 @@ public final class CostBundle {
                 : amountMultiplier;
         if (entries.size() == 1) {
             return quoteSingleEntry(entries.get(0), compiledExpressions.get(0), snapshot, variables, safeMultiplier);
+        }
+        if (entries.size() == 2) {
+            final CostEntry e0 = entries.get(0);
+            final CostEntry e1 = entries.get(1);
+            final CostType t0 = e0.type();
+            if (t0 != null && t0 == e1.type() && e0.required() && e1.required()
+                    && !(t0 == CostType.VAULT && snapshot.economySoftDisabled())) {
+                final Expression ex0 = compiledExpressions.get(0);
+                final Expression ex1 = compiledExpressions.get(1);
+                if (!Objects.equals(ex0, Expression.INVALID) && !Objects.equals(ex1, Expression.INVALID)) {
+                    final double r0 = ex0.evaluate(variables);
+                    final double r1 = ex1.evaluate(variables);
+                    if (Double.isFinite(r0) && r0 >= 0.0 && Double.isFinite(r1) && r1 >= 0.0) {
+                        final double a0 = t0.normalize(r0 * safeMultiplier);
+                        final double a1 = t0.normalize(r1 * safeMultiplier);
+                        final double total = t0.normalize(a0 + a1);
+                        final double current = snapshot.resourceFor(t0);
+                        final boolean available = (t0 != CostType.VAULT || snapshot.economyAvailable());
+                        final boolean affordable = available && hasSufficientNormalizedResource(t0, current, total);
+                        return new CostQuote(
+                                List.of(
+                                        new CostItemQuote(t0, a0, true, affordable, current, false),
+                                        new CostItemQuote(t0, a1, true, affordable, current, false)
+                                ),
+                                affordable
+                        );
+                    }
+                }
+            }
         }
 
         // First pass: evaluate raw amounts and aggregate required sums by CostType (#7)
@@ -305,8 +375,28 @@ public final class CostBundle {
         final double current = snapshot.resourceFor(type);
         final boolean available = (type != CostType.VAULT || snapshot.economyAvailable());
         final boolean affordable = !entry.required()
-                || (available && type.toBigDecimal(current).compareTo(type.toBigDecimal(amount)) >= 0);
+                || (available && hasSufficientNormalizedResource(type, current, amount));
         return new CostQuote(List.of(new CostItemQuote(type, amount, entry.required(), affordable, current, false)), affordable);
+    }
+
+    private static boolean hasSufficientNormalizedResource(
+            final CostType type,
+            final double current,
+            final double amount
+    ) {
+        if (!Double.isFinite(current) || !Double.isFinite(amount)) {
+            return type.toBigDecimal(current).compareTo(type.toBigDecimal(amount)) >= 0;
+        }
+        if (type == CostType.VAULT) {
+            if (Math.abs(current) < 1e13 && Math.abs(amount) < 1e13) {
+                return Math.round(current * 100.0) >= Math.round(amount * 100.0);
+            }
+            return type.toBigDecimal(current).compareTo(type.toBigDecimal(amount)) >= 0;
+        }
+        if (Math.abs(current) < 1e15 && Math.abs(amount) < 1e15) {
+            return Math.round(current) >= Math.round(amount);
+        }
+        return type.toBigDecimal(current).compareTo(type.toBigDecimal(amount)) >= 0;
     }
 
     /**
