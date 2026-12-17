@@ -29,6 +29,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiPredicate;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import net.kyori.adventure.text.Component;
@@ -185,12 +186,34 @@ public final class ConfiguredWarpCostEvaluator implements WarpCostEvaluator {
         if (destinations.isEmpty()) {
             return List.of();
         }
+        final List<WarpEvaluation> results = new ArrayList<>(destinations.size());
+        evaluateBatchUntil(player, source, destinations, (dest, eval) -> {
+            results.add(eval);
+            return true;
+        });
+        return results;
+    }
+
+    @Override
+    public void evaluateBatchUntil(
+            final Player player,
+            final @Nullable Aetheryte source,
+            final List<Aetheryte> destinations,
+            final BiPredicate<Aetheryte, WarpEvaluation> consumer
+    ) {
+        if (destinations.isEmpty()) {
+            return;
+        }
 
         final PluginConfig config = configSupplier.get();
         final EconomyProvider economy = economySupplier.get();
         final DimensionRouter router = routerSupplier.get();
         final boolean showOptionalCosts = config.showOptionalCosts();
         final Locale playerLocale = messages.locale(player);
+        final UUID playerId = player.getUniqueId();
+        final boolean bypassVisibility = Permissions.canBypassVisibility(player);
+        final Function<UUID, @Nullable AetheryteNetwork> networkLookup =
+                registry != null ? id -> registry.getNetworkById(id).orElse(null) : id -> null;
 
         final PetsWarpSection.Resolved effectivePets = resolveEffectivePets(source, config);
         final double petCount = effectivePets.enabled() ? PetWarpHelper.findLeashedEntities(player).size() : 0.0;
@@ -244,8 +267,10 @@ public final class ConfiguredWarpCostEvaluator implements WarpCostEvaluator {
         final double sameWorldOriginZ = sameWorldOriginLoc.getZ();
 
         final Map<UUID, Optional<World>> worldCache = new HashMap<>();
+        final Map<UUID, String> worldNameCache = new HashMap<>();
         if (sourceWorld != null && sourceWorldId != null) {
             worldCache.put(sourceWorldId, Optional.of(sourceWorld));
+            worldNameCache.put(sourceWorldId, sourceWorld.getName());
         }
         final Map<BatchRouteKey, CachedRoute> routeCache = new HashMap<>();
         final EnumMap<DenyReason, Component> errorCache = new EnumMap<>(DenyReason.class);
@@ -266,7 +291,6 @@ public final class ConfiguredWarpCostEvaluator implements WarpCostEvaluator {
 
         CostBundle.@Nullable PlayerResourceSnapshot snapshot = null;
         @Nullable Component cachedFreeCostDisplay = null;
-        final List<WarpEvaluation> results = new ArrayList<>(destinations.size());
 
         for (final Aetheryte destination : destinations) {
             final UUID destWorldId = destination.worldId();
@@ -299,7 +323,7 @@ public final class ConfiguredWarpCostEvaluator implements WarpCostEvaluator {
                 dimCostAmt = 0.0;
                 bundle = baseBundle;
                 bundleHasEntries = baseHasEntries;
-                blockReasonCode = resolveVisibilityOrNetworkDeny(player, source, destination);
+                blockReasonCode = resolveVisibilityOrNetworkDeny(playerId, bypassVisibility, networkLookup, source, destination);
             } else {
                 final @Nullable World targetWorld = worldCache
                         .computeIfAbsent(destWorldId, id -> Optional.ofNullable(worldResolver.apply(id)))
@@ -336,24 +360,23 @@ public final class ConfiguredWarpCostEvaluator implements WarpCostEvaluator {
                     } else {
                         costDisplay = CostFormatter.format(playerLocale, quote, economy, messages, showOptionalCosts);
                     }
-                    if (missingDimError != null) {
-                        results.add(WarpEvaluation.denied(
-                                costDisplay,
-                                missingDimError,
-                                DenyReason.DIMENSION_DISABLED
-                        ));
-                    } else {
-                        results.add(WarpEvaluation.denied(
-                                costDisplay,
-                                resolveErrorComponent(errorCache, playerLocale, DenyReason.NOT_FOUND),
-                                DenyReason.NOT_FOUND
-                        ));
+                    final WarpEvaluation eval = missingDimError != null
+                            ? WarpEvaluation.denied(costDisplay, missingDimError, DenyReason.DIMENSION_DISABLED)
+                            : WarpEvaluation.denied(
+                                    costDisplay,
+                                    resolveErrorComponent(errorCache, playerLocale, DenyReason.NOT_FOUND),
+                                    DenyReason.NOT_FOUND
+                            );
+                    if (!consumer.test(destination, eval)) {
+                        return;
                     }
                     continue;
                 }
 
                 final @Nullable DenyReason visibilityOrNetworkDeny = resolveVisibilityOrNetworkDeny(
-                        player,
+                        playerId,
+                        bypassVisibility,
+                        networkLookup,
                         source,
                         destination
                 );
@@ -435,7 +458,7 @@ public final class ConfiguredWarpCostEvaluator implements WarpCostEvaluator {
             }
 
             final String destWorldName = resolvedTargetWorld != null
-                    ? resolvedTargetWorld.getName()
+                    ? worldNameCache.computeIfAbsent(destWorldId, id -> resolvedTargetWorld.getName())
                     : destination.worldName();
             final @Nullable Component dimBlockError = resolveBatchDimensionError(
                     sourceDimensionError,
@@ -489,7 +512,7 @@ public final class ConfiguredWarpCostEvaluator implements WarpCostEvaluator {
                     snapshot = CostBundle.PlayerResourceSnapshot.capture(player, economy);
                     snapshot.populateVariables(vars);
                 }
-                populateContextVariables(vars, blockDist, horizDist, chunkDist, dy, crossDim, hops, dimCostAmt, petCount);
+                populateContextVariables(vars, bundle.contextVariableMask(), blockDist, horizDist, chunkDist, dy, crossDim, hops, dimCostAmt, petCount);
                 quote = bundle.quoteWithPopulatedVariables(snapshot, vars);
             } else {
                 quote = CostQuote.FREE;
@@ -515,10 +538,10 @@ public final class ConfiguredWarpCostEvaluator implements WarpCostEvaluator {
             } else {
                 blockReason = null;
             }
-            results.add(toWarpEvaluation(playerLocale, quote, economy, costDisplay, blockReason, blockReasonCode));
+            if (!consumer.test(destination, toWarpEvaluation(playerLocale, quote, economy, costDisplay, blockReason, blockReasonCode))) {
+                return;
+            }
         }
-
-        return results;
     }
 
     private @Nullable Component resolveBatchDimensionError(
@@ -927,6 +950,22 @@ public final class ConfiguredWarpCostEvaluator implements WarpCostEvaluator {
     ) {
         final Function<UUID, @Nullable AetheryteNetwork> networkLookup =
                 registry != null ? id -> registry.getNetworkById(id).orElse(null) : id -> null;
+        return resolveVisibilityOrNetworkDeny(
+                player.getUniqueId(),
+                Permissions.canBypassVisibility(player),
+                networkLookup,
+                source,
+                destination
+        );
+    }
+
+    private @Nullable DenyReason resolveVisibilityOrNetworkDeny(
+            final UUID playerId,
+            final boolean bypassVisibility,
+            final Function<UUID, @Nullable AetheryteNetwork> networkLookup,
+            final @Nullable Aetheryte source,
+            final Aetheryte destination
+    ) {
         if (!WarpDestinationQuery.canRouteBetweenAetherytes(source, destination, networkLookup)) {
             return DenyReason.NETWORK_MISMATCH;
         }
@@ -935,13 +974,13 @@ public final class ConfiguredWarpCostEvaluator implements WarpCostEvaluator {
                     ? registry.getNetworkById(destination.networkId()).orElse(null)
                     : null;
             if (net != null) {
-                if (!Permissions.canAccessVisibility(player, player.getUniqueId(), net)) {
+                if (!net.isAccessibleTo(playerId, bypassVisibility)) {
                     return DenyReason.VISIBILITY_DENIED;
                 }
-            } else if (!Permissions.canBypassVisibility(player)) {
+            } else if (!bypassVisibility) {
                 return DenyReason.VISIBILITY_DENIED;
             }
-        } else if (!Permissions.canAccessVisibility(player, player.getUniqueId(), destination)) {
+        } else if (!destination.isAccessibleTo(playerId) && !bypassVisibility) {
             return DenyReason.VISIBILITY_DENIED;
         }
         return null;
@@ -1025,14 +1064,56 @@ public final class ConfiguredWarpCostEvaluator implements WarpCostEvaluator {
             final double dimensionCostAmount,
             final double petCount
     ) {
-        map.put("block_distance", blockDistance);
-        map.put("horizontal_distance", horizontalDistance);
-        map.put("chunk_distance", chunkDistance);
-        map.put("dy", dy);
-        map.put("cross_dimension", crossDimension);
-        map.put("hops", hops);
-        map.put("dimension_cost", dimensionCostAmount);
-        map.put("amount", dimensionCostAmount);
-        map.put("pet_count", petCount);
+        populateContextVariables(
+                map,
+                CostBundle.VAR_ALL_CONTEXT,
+                blockDistance,
+                horizontalDistance,
+                chunkDistance,
+                dy,
+                crossDimension,
+                hops,
+                dimensionCostAmount,
+                petCount
+        );
+    }
+
+    private static void populateContextVariables(
+            final Map<String, Double> map,
+            final int variableMask,
+            final double blockDistance,
+            final double horizontalDistance,
+            final double chunkDistance,
+            final double dy,
+            final double crossDimension,
+            final double hops,
+            final double dimensionCostAmount,
+            final double petCount
+    ) {
+        if ((variableMask & CostBundle.VAR_BLOCK_DISTANCE) != 0) {
+            map.put("block_distance", blockDistance);
+        }
+        if ((variableMask & CostBundle.VAR_HORIZONTAL_DISTANCE) != 0) {
+            map.put("horizontal_distance", horizontalDistance);
+        }
+        if ((variableMask & CostBundle.VAR_CHUNK_DISTANCE) != 0) {
+            map.put("chunk_distance", chunkDistance);
+        }
+        if ((variableMask & CostBundle.VAR_DY) != 0) {
+            map.put("dy", dy);
+        }
+        if ((variableMask & CostBundle.VAR_CROSS_DIMENSION) != 0) {
+            map.put("cross_dimension", crossDimension);
+        }
+        if ((variableMask & CostBundle.VAR_HOPS) != 0) {
+            map.put("hops", hops);
+        }
+        if ((variableMask & CostBundle.VAR_AMOUNT) != 0) {
+            map.put("dimension_cost", dimensionCostAmount);
+            map.put("amount", dimensionCostAmount);
+        }
+        if ((variableMask & CostBundle.VAR_PET_COUNT) != 0) {
+            map.put("pet_count", petCount);
+        }
     }
 }

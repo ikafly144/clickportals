@@ -35,6 +35,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.DoubleSupplier;
@@ -232,6 +233,23 @@ public final class AetheryteService {
         }
 
         /**
+         * Evaluates destinations incrementally with shared player/batch context, stopping early as soon as
+         * {@code consumer} returns {@code false}.
+         */
+        default void evaluateBatchUntil(
+                final Player player,
+                final @Nullable Aetheryte source,
+                final List<Aetheryte> destinations,
+                final BiPredicate<Aetheryte, WarpEvaluation> consumer
+        ) {
+            for (final Aetheryte destination : destinations) {
+                if (!consumer.test(destination, evaluate(player, source, destination))) {
+                    break;
+                }
+            }
+        }
+
+        /**
          * Charges the warp cost on the player's entity scheduler right before teleportation.
          *
          * @return {@code true} if the charge succeeded, {@code false} if insufficient funds/resources.
@@ -288,12 +306,21 @@ public final class AetheryteService {
     private final IntSupplier globalCooldownTicksSupplier;
     private volatile DoubleSupplier globalMinDistanceSupplier = () -> 0.0;
     private volatile IntSupplier maxFavoritesPerPlayerSupplier = () -> -1;
+    private record DimensionDisplayCache(
+            DimensionRoutesConfig config,
+            ConcurrentHashMap<String, Component> displayComponents,
+            ConcurrentHashMap<String, String> plainNames
+    ) {
+    }
+
     private volatile Supplier<DimensionRoutesConfig> dimensionConfigSupplier = DimensionRoutesConfig::defaults;
+    private volatile @Nullable DimensionDisplayCache dimensionDisplayCache;
     private final ToLongFunction<Player> tickSupplier;
     private final CooldownPacketSender cooldownPacketSender;
     private volatile WarpCostEvaluator costEvaluator;
     private volatile EconomyProvider economyProvider = NoopEconomyProvider.INSTANCE;
     private volatile Function<UUID, @Nullable String> ownerNameLookup = AetheryteService::defaultOwnerNameLookup;
+    private volatile boolean customOwnerNameLookup = false;
     private volatile Function<String, @Nullable ResolvedPlayer> playerByNameLookup = AetheryteService::defaultPlayerByNameLookup;
     private final Set<UUID> pendingPlacements = ConcurrentHashMap.newKeySet();
     private final Set<UUID> inFlightWarps = ConcurrentHashMap.newKeySet();
@@ -635,6 +662,7 @@ public final class AetheryteService {
         this.dimensionConfigSupplier = dimensionConfigSupplier != null
                 ? dimensionConfigSupplier
                 : DimensionRoutesConfig::defaults;
+        this.dimensionDisplayCache = null;
     }
 
     /**
@@ -707,11 +735,29 @@ public final class AetheryteService {
         return Component.text(worldName);
     }
 
+    private DimensionDisplayCache activeDimensionDisplayCache() {
+        final DimensionRoutesConfig active = dimensionConfig();
+        DimensionDisplayCache cache = this.dimensionDisplayCache;
+        if (cache == null || !cache.config().equals(active)) {
+            cache = new DimensionDisplayCache(active, new ConcurrentHashMap<>(), new ConcurrentHashMap<>());
+            this.dimensionDisplayCache = cache;
+        }
+        return cache;
+    }
+
     /**
      * Resolves a dimension's UI display component using the active configuration (#63).
      */
     public Component resolveDimensionDisplayComponent(final String worldName) {
-        return resolveDimensionDisplayComponent(dimensionConfig(), worldName);
+        final DimensionDisplayCache cache = activeDimensionDisplayCache();
+        final Component cached = cache.displayComponents().get(worldName);
+        if (cached != null) {
+            return cached;
+        }
+        return cache.displayComponents().computeIfAbsent(
+                worldName,
+                name -> resolveDimensionDisplayComponent(cache.config(), name)
+        );
     }
 
     /**
@@ -725,7 +771,20 @@ public final class AetheryteService {
      * Resolves the plain-text form of a dimension's display name for search and sorting (#63).
      */
     public String resolveDimensionPlainName(final String worldName) {
-        return PlainTextComponentSerializer.plainText().serialize(resolveDimensionDisplayComponent(worldName));
+        final DimensionDisplayCache cache = activeDimensionDisplayCache();
+        final String cached = cache.plainNames().get(worldName);
+        if (cached != null) {
+            return cached;
+        }
+        return cache.plainNames().computeIfAbsent(
+                worldName,
+                name -> PlainTextComponentSerializer.plainText().serialize(
+                        cache.displayComponents().computeIfAbsent(
+                                name,
+                                n -> resolveDimensionDisplayComponent(cache.config(), n)
+                        )
+                )
+        );
     }
 
     /**
@@ -1302,6 +1361,7 @@ public final class AetheryteService {
      */
     public void setOwnerNameLookup(final Function<UUID, @Nullable String> ownerNameLookup) {
         this.ownerNameLookup = ownerNameLookup != null ? ownerNameLookup : AetheryteService::defaultOwnerNameLookup;
+        this.customOwnerNameLookup = ownerNameLookup != null;
     }
 
     private static @Nullable String defaultOwnerNameLookup(final UUID ownerId) {
@@ -1356,12 +1416,12 @@ public final class AetheryteService {
         if (resolved == null || resolved.isBlank()) {
             resolved = aetheryte.ownerName();
         }
-        if (resolved == null || resolved.isBlank()) {
+        if ((resolved == null || resolved.isBlank()) && customOwnerNameLookup) {
             resolved = ownerNameLookup.apply(ownerId);
         }
         final String finalName = (resolved != null && !resolved.isBlank())
                 ? resolved
-                : PlainTextComponentSerializer.plainText().serialize(messages.get(viewer, MessageKey.DIALOG_WARP_UNKNOWN_OWNER));
+                : messages.unknownOwnerPlain(viewer);
         if (cache != null) {
             cache.put(ownerId, finalName);
         }
@@ -2091,35 +2151,90 @@ public final class AetheryteService {
             return List.of();
         }
         final List<WarpEvaluation> raw = costEvaluator.evaluateBatch(player, source, destinations);
+        final DimensionRoutesConfig dimensions = dimensionConfig();
+        final boolean bypassDimension = Permissions.canBypassDimension(player);
+        final UUID playerId = player.getUniqueId();
+        final boolean bypassVisibility = Permissions.canBypassVisibility(player);
         final @Nullable String sourceWorldName = resolveSourceWorldName(player, source);
-        final @Nullable Component sourceDisableError = resolveDisabledDimensionError(player, sourceWorldName);
+        final @Nullable Component sourceDisableError = (sourceWorldName != null
+                && !bypassDimension
+                && !dimensions.isUseAllowed(sourceWorldName))
+                ? messages.errorDimensionUseDisabled(player, resolveDimensionDisplayComponent(sourceWorldName))
+                : null;
+        final Map<UUID, String> worldNameCache = new LinkedHashMap<>();
         final Map<String, Component> destDisableErrorCache = new LinkedHashMap<>();
         final boolean hasUsePerm = canUse(player);
         final @Nullable Component noPermMsg = hasUsePerm ? null : messages.get(player, MessageKey.ERROR_NO_WARP_PERMISSION);
         final boolean canBypass = hasUsePerm && Permissions.canBypassWarpCost(player);
-        final @Nullable String plainFree = canBypass
-                ? net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText()
-                        .serialize(messages.freeCostLabel(player))
-                : null;
+        final @Nullable String plainFree = canBypass ? messages.freeCostPlain(player) : null;
+        @Nullable Component visibilityDeniedMsg = null;
+        @Nullable Component networkMismatchMsg = null;
 
         final List<WarpEvaluation> results = new ArrayList<>(raw.size());
         for (int i = 0; i < raw.size(); i++) {
             final Aetheryte dest = destinations.get(i);
-            final WarpEvaluation checked = applyVisibilityAndNetworkCheck(
-                    player,
-                    source,
-                    dest,
-                    applyDimensionUseCheck(
-                            player,
+            WarpEvaluation checked = raw.get(i);
+            if (checked.denyReasonCode() != WarpEvaluation.DenyReason.DIMENSION_DISABLED) {
+                if (sourceDisableError != null) {
+                    checked = WarpEvaluation.denied(
+                            checked.costDisplay(),
                             sourceDisableError,
-                            dest,
-                            destDisableErrorCache,
-                            raw.get(i)
-                    )
-            );
+                            WarpEvaluation.DenyReason.DIMENSION_DISABLED
+                    );
+                } else if (!bypassDimension) {
+                    final String destWorldName = worldNameCache.computeIfAbsent(
+                            dest.worldId(),
+                            id -> resolveWorldName(id, dest.worldName())
+                    );
+                    if (!dimensions.isUseAllowed(destWorldName)) {
+                        final Component err = destDisableErrorCache.computeIfAbsent(
+                                destWorldName,
+                                name -> messages.errorDimensionUseDisabled(player, resolveDimensionDisplayComponent(name))
+                        );
+                        checked = WarpEvaluation.denied(
+                                checked.costDisplay(),
+                                err,
+                                WarpEvaluation.DenyReason.DIMENSION_DISABLED
+                        );
+                    }
+                }
+            }
+            final WarpEvaluation.DenyReason existing = checked.denyReasonCode();
+            if (existing != WarpEvaluation.DenyReason.DIMENSION_DISABLED
+                    && existing != WarpEvaluation.DenyReason.NOT_FOUND
+                    && existing != WarpEvaluation.DenyReason.VISIBILITY_DENIED
+                    && existing != WarpEvaluation.DenyReason.NETWORK_MISMATCH) {
+                if (!canAccessDestination(playerId, bypassVisibility, dest)) {
+                    if (visibilityDeniedMsg == null) {
+                        visibilityDeniedMsg = messages.get(player, MessageKey.ERROR_VISIBILITY_DENIED);
+                    }
+                    checked = WarpEvaluation.denied(
+                            checked.costDisplay(),
+                            visibilityDeniedMsg,
+                            WarpEvaluation.DenyReason.VISIBILITY_DENIED
+                    );
+                } else if (!isNetworkRoutable(source, dest)) {
+                    if (networkMismatchMsg == null) {
+                        networkMismatchMsg = messages.get(player, MessageKey.ERROR_NETWORK_MISMATCH);
+                    }
+                    checked = WarpEvaluation.denied(
+                            checked.costDisplay(),
+                            networkMismatchMsg,
+                            WarpEvaluation.DenyReason.NETWORK_MISMATCH
+                    );
+                }
+            }
             results.add(applyPermissionAndBypass(player, checked, hasUsePerm, canBypass, noPermMsg, plainFree));
         }
         return results;
+    }
+
+    private boolean canAccessDestination(final UUID playerId, final boolean bypassVisibility, final Aetheryte aetheryte) {
+        final AetheryteNetwork network = networkFor(aetheryte);
+        if (network != null) {
+            return network.isAccessibleTo(playerId, bypassVisibility);
+        }
+        return aetheryte.isAccessibleTo(playerId) || bypassVisibility;
     }
 
     private WarpEvaluation applyVisibilityAndNetworkCheck(
@@ -4817,24 +4932,33 @@ public final class AetheryteService {
         if (!Permissions.canBypassWarpCost(player) || !canUse(player) || reachableDestinations.isEmpty()) {
             return Optional.empty();
         }
-        final List<WarpEvaluation> rawEvaluations = costEvaluator.evaluateBatch(player, source, reachableDestinations);
-        final String plainFree = PlainTextComponentSerializer.plainText().serialize(messages.freeCostLabel(player));
-        final Map<String, Component> distinctCosts = new LinkedHashMap<>();
-        final int count = Math.min(rawEvaluations.size(), reachableDestinations.size());
-        for (int i = 0; i < count; i++) {
-            final Aetheryte dest = reachableDestinations.get(i);
-            if (!isDimensionUseAllowed(player, resolveWorldName(dest.worldId(), dest.worldName()))) {
-                continue;
+        final DimensionRoutesConfig dimensions = dimensionConfig();
+        final boolean bypassDimension = Permissions.canBypassDimension(player);
+        final Map<UUID, String> worldNameCache = new LinkedHashMap<>();
+        final String plainFree = messages.freeCostPlain(player);
+        final Map<String, Component> distinctCosts = new LinkedHashMap<>(4);
+        costEvaluator.evaluateBatchUntil(player, source, reachableDestinations, (dest, rawEval) -> {
+            if (!bypassDimension) {
+                final String destWorldName = worldNameCache.computeIfAbsent(
+                        dest.worldId(),
+                        id -> resolveWorldName(id, dest.worldName())
+                );
+                if (!dimensions.isUseAllowed(destWorldName)) {
+                    return true;
+                }
             }
-            final WarpEvaluation rawEval = rawEvaluations.get(i);
             if (!rawEval.allowed() && rawEval.denyReasonCode() != WarpEvaluation.DenyReason.INSUFFICIENT_COST) {
-                continue;
+                return true;
             }
             final String plain = PlainTextComponentSerializer.plainText().serialize(rawEval.costDisplay());
             if (!plain.isBlank() && !plain.equals(plainFree)) {
                 distinctCosts.putIfAbsent(plain, rawEval.costDisplay());
+                if (distinctCosts.size() >= 3) {
+                    return false;
+                }
             }
-        }
+            return true;
+        });
         if (distinctCosts.isEmpty()) {
             return Optional.empty();
         }

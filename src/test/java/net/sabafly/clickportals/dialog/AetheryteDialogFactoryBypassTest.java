@@ -34,6 +34,8 @@ import java.util.OptionalDouble;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
@@ -523,6 +525,315 @@ class AetheryteDialogFactoryBypassTest {
                     viewer, WarpDialogState.root(WarpSortOrder.NAME).toNetwork(blankNetId), all
             );
             assertThat(PLAIN.serialize(blankScope)).contains(blankNetId.toString());
+        } finally {
+            serverField.set(null, null);
+        }
+    }
+
+    @Test
+    void collectRootWarpCostBypassReasonStopsAfterThreeDistinctNonFreeSummaries() {
+        final ClickPortals plugin = mock(ClickPortals.class);
+        final AetheryteRegistry registry = new AetheryteRegistry();
+        final Messages messages = Messages.defaults();
+        final AtomicInteger evalCalls = new AtomicInteger();
+
+        final WarpCostEvaluator countingEvaluator = (p, src, dst) -> {
+            final int idx = evalCalls.incrementAndGet();
+            return switch (idx) {
+                case 1 -> WarpEvaluation.permitted(messages.freeCostLabel(p)); // free -> ignored
+                case 2 -> WarpEvaluation.permitted(Component.text("10 Coins")); // distinct #1
+                case 3 -> WarpEvaluation.permitted(Component.text("10 Coins")); // duplicate -> ignored
+                case 4 -> WarpEvaluation.permitted(Component.text("20 Coins")); // distinct #2
+                case 5 -> WarpEvaluation.permitted(Component.text("30 Coins")); // distinct #3 -> stop!
+                default -> WarpEvaluation.permitted(Component.text((idx * 10) + " Coins"));
+            };
+        };
+
+        final AetheryteService service = new AetheryteService(
+                plugin,
+                registry,
+                VariationRegistry.defaults(),
+                NoopHologramService.INSTANCE,
+                messages,
+                () -> -1,
+                countingEvaluator
+        );
+
+        final UUID ownerId = UUID.randomUUID();
+        final Aetheryte source = new Aetheryte(
+                UUID.randomUUID(), "Origin", SOURCE_WORLD_ID, "world", 0, 64, 0, ownerId, 1L
+        );
+        final java.util.List<Aetheryte> destinations = new java.util.ArrayList<>();
+        for (int i = 0; i < 50; i++) {
+            destinations.add(new Aetheryte(
+                    UUID.randomUUID(), "Dest-" + i, SOURCE_WORLD_ID, "world", (i + 1) * 10, 64, 0, ownerId, i + 2L
+            ));
+        }
+
+        final Player player = mock(Player.class);
+        when(player.getUniqueId()).thenReturn(ownerId);
+        when(player.locale()).thenReturn(Locale.US);
+        when(player.hasPermission(Permissions.USE)).thenReturn(true);
+        when(player.hasPermission(Permissions.BYPASS_COST_WARP)).thenReturn(true);
+
+        final var reason = service.collectRootWarpCostBypassReason(player, source, destinations);
+        assertThat(reason).isPresent();
+        assertThat(PLAIN.serialize(reason.get()))
+                .contains("10 Coins")
+                .contains("20 Coins")
+                .contains(" ...")
+                .doesNotContain("30 Coins");
+        assertThat(evalCalls.get()).isEqualTo(5);
+    }
+
+    @Test
+    void resolveDimensionPlainNameCachesPerConfigAndRefreshesAfterReload() {
+        final ClickPortals plugin = mock(ClickPortals.class);
+        final AetheryteRegistry registry = new AetheryteRegistry();
+        final Messages messages = Messages.defaults();
+        final AetheryteService service = new AetheryteService(
+                plugin,
+                registry,
+                VariationRegistry.defaults(),
+                NoopHologramService.INSTANCE,
+                messages,
+                () -> -1,
+                (p, s, d) -> WarpEvaluation.permitted(Component.text("Free"))
+        );
+
+        final DimensionRoutesConfig initialConfig = new DimensionRoutesConfig(
+                List.of(),
+                Map.of(),
+                List.of(),
+                Map.of("world_nether", new DimensionWorldConfig("<red>The Nether</red>", true, true))
+        );
+        final AtomicReference<DimensionRoutesConfig> activeConfig = new AtomicReference<>(initialConfig);
+        service.setDimensionConfigSupplier(activeConfig::get);
+
+        final String firstPlain = service.resolveDimensionPlainName("world_nether");
+        final String secondPlain = service.resolveDimensionPlainName("world_nether");
+        final Component firstComp = service.resolveDimensionDisplayComponent("world_nether");
+        final Component secondComp = service.resolveDimensionDisplayComponent("world_nether");
+
+        assertThat(firstPlain).isEqualTo("The Nether");
+        assertThat(secondPlain).isSameAs(firstPlain);
+        assertThat(secondComp).isSameAs(firstComp);
+
+        // Simulate config reload updating DimensionRoutesConfig
+        final DimensionRoutesConfig reloadedConfig = new DimensionRoutesConfig(
+                List.of(),
+                Map.of(),
+                List.of(),
+                Map.of("world_nether", new DimensionWorldConfig("<gold>Inferno Realm</gold>", true, true))
+        );
+        activeConfig.set(reloadedConfig);
+
+        final String reloadedPlain = service.resolveDimensionPlainName("world_nether");
+        final Component reloadedComp = service.resolveDimensionDisplayComponent("world_nether");
+        assertThat(reloadedPlain).isEqualTo("Inferno Realm");
+        assertThat(PLAIN.serialize(reloadedComp)).isEqualTo("Inferno Realm");
+        assertThat(service.resolveDimensionPlainName("world_nether")).isSameAs(reloadedPlain);
+    }
+
+    @Test
+    void resolveScopedAetherytesUsesWorldAndNetworkSubsets() {
+        final ClickPortals plugin = mock(ClickPortals.class);
+        final AetheryteRegistry registry = new AetheryteRegistry();
+        final Messages messages = Messages.defaults();
+        final AetheryteService service = new AetheryteService(
+                plugin,
+                registry,
+                VariationRegistry.defaults(),
+                NoopHologramService.INSTANCE,
+                messages,
+                () -> -1,
+                (p, s, d) -> WarpEvaluation.permitted(Component.text("Free"))
+        );
+        final AetheryteDialogFactory factory = new AetheryteDialogFactory(service, messages);
+
+        final World overworld = mock(World.class);
+        when(overworld.getUID()).thenReturn(SOURCE_WORLD_ID);
+        when(overworld.getName()).thenReturn("world");
+        when(overworld.getPersistentDataContainer()).thenReturn(mock(PersistentDataContainer.class));
+
+        final World nether = mock(World.class);
+        when(nether.getUID()).thenReturn(DEST_WORLD_ID);
+        when(nether.getName()).thenReturn("world_nether");
+        when(nether.getPersistentDataContainer()).thenReturn(mock(PersistentDataContainer.class));
+
+        final UUID ownerId = UUID.randomUUID();
+        final UUID netId = UUID.randomUUID();
+        final Aetheryte hub = new Aetheryte(
+                UUID.randomUUID(), "Hub", SOURCE_WORLD_ID, "world", 0, 64, 0, ownerId, 1L
+        );
+        final Aetheryte netChild = new Aetheryte(
+                UUID.randomUUID(), "District", SOURCE_WORLD_ID, "world", 10, 64, 0, ownerId, 2L,
+                Aetheryte.DEFAULT_VARIATION, "Alice", AetheryteVisibility.PUBLIC, Set.of(), netId
+        );
+        final Aetheryte netherGate = new Aetheryte(
+                UUID.randomUUID(), "NetherGate", DEST_WORLD_ID, "world_nether", 20, 64, 0, ownerId, 3L
+        );
+        final AetheryteNetwork network = new AetheryteNetwork(
+                netId, "City Transit", SOURCE_WORLD_ID, "world", ownerId, "Alice", 1L,
+                AetheryteVisibility.PUBLIC, Set.of(), hub.id()
+        );
+
+        registry.register(overworld, hub);
+        registry.register(overworld, netChild);
+        registry.register(nether, netherGate);
+        registry.registerNetwork(overworld, network);
+
+        assertThat(factory.resolveScopedAetherytes(WarpDialogState.root(WarpSortOrder.NAME).toWorld(DEST_WORLD_ID)))
+                .extracting(Aetheryte::name)
+                .containsExactly("NetherGate");
+        assertThat(factory.resolveScopedAetherytes(WarpDialogState.root(WarpSortOrder.NAME).toNetwork(netId)))
+                .extracting(Aetheryte::name)
+                .containsExactly("District");
+        assertThat(factory.resolveScopedAetherytes(WarpDialogState.root(WarpSortOrder.NAME).toAll()))
+                .hasSize(3);
+    }
+
+    @Test
+    void resolveOwnerNameAvoidsOfflinePlayerDiskLookupWhenOwnerNameIsBlank() throws Exception {
+        final Field serverField = Bukkit.class.getDeclaredField("server");
+        serverField.setAccessible(true);
+        try {
+            final Server server = mock(Server.class);
+            serverField.set(null, server);
+
+            final ClickPortals plugin = mock(ClickPortals.class);
+            final AetheryteRegistry registry = new AetheryteRegistry();
+            final Messages messages = Messages.defaults();
+            final AetheryteService service = new AetheryteService(
+                    plugin,
+                    registry,
+                    VariationRegistry.defaults(),
+                    NoopHologramService.INSTANCE,
+                    messages,
+                    () -> -1,
+                    (p, s, d) -> WarpEvaluation.permitted(Component.text("Free"))
+            );
+
+            final UUID offlineOwnerId = UUID.randomUUID();
+            final Aetheryte legacyWithoutOwnerName = new Aetheryte(
+                    UUID.randomUUID(), "Legacy", SOURCE_WORLD_ID, "world", 0, 64, 0, offlineOwnerId, 1L,
+                    Aetheryte.DEFAULT_VARIATION, null
+            );
+            final Player viewer = mock(Player.class);
+            when(viewer.locale()).thenReturn(Locale.US);
+
+            final String resolved = service.resolveOwnerName(legacyWithoutOwnerName, viewer, new java.util.HashMap<>());
+            assertThat(resolved).isEqualTo("Unknown");
+            verify(server, org.mockito.Mockito.never()).getOfflinePlayer(any(UUID.class));
+        } finally {
+            serverField.set(null, null);
+        }
+    }
+
+    @Test
+    void planRootMenuComputesGroupsFavoritesAndReachableDestinationsInSinglePass() throws Exception {
+        final Field serverField = Bukkit.class.getDeclaredField("server");
+        serverField.setAccessible(true);
+        try {
+            final Server server = mock(Server.class);
+            final World overworld = mock(World.class);
+            when(overworld.getUID()).thenReturn(SOURCE_WORLD_ID);
+            when(overworld.getName()).thenReturn("world");
+            when(overworld.getEnvironment()).thenReturn(World.Environment.NORMAL);
+            when(overworld.getPersistentDataContainer()).thenReturn(mock(PersistentDataContainer.class));
+
+            final World nether = mock(World.class);
+            when(nether.getUID()).thenReturn(DEST_WORLD_ID);
+            when(nether.getName()).thenReturn("world_nether");
+            when(nether.getEnvironment()).thenReturn(World.Environment.NETHER);
+            when(nether.getPersistentDataContainer()).thenReturn(mock(PersistentDataContainer.class));
+
+            when(server.getWorld(SOURCE_WORLD_ID)).thenReturn(overworld);
+            when(server.getWorld(DEST_WORLD_ID)).thenReturn(nether);
+            serverField.set(null, server);
+
+            final ClickPortals plugin = mock(ClickPortals.class);
+            final AetheryteRegistry registry = new AetheryteRegistry();
+            final Messages messages = Messages.defaults();
+            final AetheryteService service = new AetheryteService(
+                    plugin,
+                    registry,
+                    VariationRegistry.defaults(),
+                    NoopHologramService.INSTANCE,
+                    messages,
+                    () -> -1,
+                    (p, s, d) -> WarpEvaluation.permitted(Component.text("Free"))
+            );
+            final AetheryteDialogFactory factory = new AetheryteDialogFactory(service, messages);
+
+            final UUID ownerId = UUID.randomUUID();
+            final UUID netId = UUID.randomUUID();
+            final Aetheryte hub = new Aetheryte(
+                    UUID.randomUUID(), "Hub", SOURCE_WORLD_ID, "world", 0, 64, 0, ownerId, 1L
+            );
+            final Aetheryte netChild = new Aetheryte(
+                    UUID.randomUUID(), "District", SOURCE_WORLD_ID, "world", 10, 64, 0, ownerId, 2L,
+                    Aetheryte.DEFAULT_VARIATION, "Alice", AetheryteVisibility.PUBLIC, Set.of(), netId
+            );
+            final Aetheryte overworldGate = new Aetheryte(
+                    UUID.randomUUID(), "OverworldGate", SOURCE_WORLD_ID, "world", 30, 64, 0, ownerId, 3L
+            );
+            final Aetheryte netherGate = new Aetheryte(
+                    UUID.randomUUID(), "NetherGate", DEST_WORLD_ID, "world_nether", 40, 64, 0, ownerId, 4L
+            );
+            final AetheryteNetwork network = new AetheryteNetwork(
+                    netId, "City Transit", SOURCE_WORLD_ID, "world", ownerId, "Alice", 1L,
+                    AetheryteVisibility.PUBLIC, Set.of(), hub.id()
+            );
+
+            registry.register(overworld, hub);
+            registry.register(overworld, netChild);
+            registry.register(overworld, overworldGate);
+            registry.register(nether, netherGate);
+            registry.registerNetwork(overworld, network);
+
+            final Player viewer = mock(Player.class);
+            when(viewer.getUniqueId()).thenReturn(ownerId);
+            when(viewer.locale()).thenReturn(Locale.US);
+            when(viewer.hasPermission(Permissions.USE)).thenReturn(true);
+            final PersistentDataContainer pdc = mock(PersistentDataContainer.class);
+            when(viewer.getPersistentDataContainer()).thenReturn(pdc);
+            when(pdc.get(AetheryteService.FAVORITES_KEY, org.bukkit.persistence.PersistentDataType.LIST.strings()))
+                    .thenReturn(List.of(netChild.id().toString(), netherGate.id().toString()));
+
+            final AtomicInteger iteratorCalls = new AtomicInteger();
+            final List<Aetheryte> backing = registry.getAll();
+            final List<Aetheryte> singlePassTracked = new java.util.AbstractList<>() {
+                @Override
+                public Aetheryte get(final int index) {
+                    return backing.get(index);
+                }
+
+                @Override
+                public int size() {
+                    return backing.size();
+                }
+
+                @Override
+                public java.util.Iterator<Aetheryte> iterator() {
+                    iteratorCalls.incrementAndGet();
+                    return backing.iterator();
+                }
+            };
+
+            final AetheryteDialogFactory.RootMenuPlan plan = factory.planRootMenu(viewer, hub, singlePassTracked);
+            assertThat(iteratorCalls.get()).isEqualTo(1);
+            assertThat(plan.networkGroups()).containsExactly(new NetworkGroup(netId, "City Transit", 1));
+            assertThat(plan.worldGroups()).extracting(WorldGroup::worldId)
+                    .containsExactly(SOURCE_WORLD_ID, DEST_WORLD_ID);
+            assertThat(plan.worldGroups()).extracting(WorldGroup::destinationCount)
+                    .containsExactly(1, 1);
+            assertThat(plan.reachableFavoritesCount()).isEqualTo(2);
+            assertThat(plan.normalReachableCount()).isEqualTo(2);
+            assertThat(plan.totalReachableCount()).isEqualTo(3);
+            assertThat(plan.reachableDestinations())
+                    .extracting(Aetheryte::name)
+                    .containsExactlyInAnyOrder("District", "OverworldGate", "NetherGate");
         } finally {
             serverField.set(null, null);
         }

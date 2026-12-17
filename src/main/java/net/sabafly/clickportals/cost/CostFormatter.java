@@ -84,6 +84,18 @@ public final class CostFormatter {
             }
             return formatSingleItem(locale, item.type(), item.amount(), economy, messages);
         }
+        if (items.size() == 2) {
+            final CostItemQuote first = items.get(0);
+            final CostItemQuote second = items.get(1);
+            if (!first.disabled() && !second.disabled()
+                    && first.amount() > 0.0 && second.amount() > 0.0
+                    && (showOptionalCosts || (first.required() && second.required()))
+                    && first.type() != null && first.type() == second.type()
+                    && Double.isFinite(first.amount()) && Double.isFinite(second.amount())) {
+                final double sum = first.type().normalize(first.amount() + second.amount());
+                return formatSingleItem(locale, first.type(), sum, economy, messages);
+            }
+        }
 
         final Map<CostType, BigDecimal> aggregated = new LinkedHashMap<>();
         boolean hasInvalid = false;
