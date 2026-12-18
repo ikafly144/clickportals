@@ -15,6 +15,7 @@ import xyz.jpenilla.runpaper.task.RunServer
 
 plugins {
     java
+    jacoco
     `jvm-test-suite`
     alias(libs.plugins.run.paper)
     alias(libs.plugins.resource.factory.paper)
@@ -277,11 +278,46 @@ testing {
                         testLogging {
                             events("passed", "skipped", "failed")
                         }
+                        finalizedBy(tasks.jacocoTestReport)
                     }
                 }
             }
         }
     }
+}
+
+jacoco {
+    toolVersion = "0.8.14"
+}
+
+tasks.jacocoTestReport {
+    dependsOn(tasks.test)
+    reports {
+        xml.required = true
+        html.required = true
+    }
+}
+
+tasks.jacocoTestCoverageVerification {
+    dependsOn(tasks.test)
+    violationRules {
+        rule {
+            limit {
+                counter = "LINE"
+                value = "COVEREDRATIO"
+                minimum = "0.64".toBigDecimal()
+            }
+            limit {
+                counter = "BRANCH"
+                value = "COVEREDRATIO"
+                minimum = "0.56".toBigDecimal()
+            }
+        }
+    }
+}
+
+tasks.named("check") {
+    dependsOn(tasks.jacocoTestReport, tasks.jacocoTestCoverageVerification)
 }
 
 tasks.register<Test>("performanceTest") {
