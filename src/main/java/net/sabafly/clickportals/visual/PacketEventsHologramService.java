@@ -25,6 +25,8 @@ import com.github.retrooper.packetevents.event.PacketListenerPriority;
 import com.github.retrooper.packetevents.event.PacketReceiveEvent;
 import com.github.retrooper.packetevents.event.PacketSendEvent;
 import com.github.retrooper.packetevents.event.UserDisconnectEvent;
+import com.github.retrooper.packetevents.manager.server.ServerVersion;
+import com.github.retrooper.packetevents.netty.buffer.ByteBufHelper;
 import com.github.retrooper.packetevents.protocol.entity.data.EntityData;
 import com.github.retrooper.packetevents.protocol.entity.data.EntityDataTypes;
 import com.github.retrooper.packetevents.protocol.entity.type.EntityTypes;
@@ -500,42 +502,7 @@ public final class PacketEventsHologramService implements HologramService {
         final PacketListenerAbstract monitorListener = new PacketListenerAbstract(PacketListenerPriority.MONITOR) {
             @Override
             public void onPacketSend(final PacketSendEvent event) {
-                final var packetType = event.getPacketType();
-                if (packetType != PacketType.Play.Server.SPAWN_ENTITY
-                        && packetType != PacketType.Play.Server.DESTROY_ENTITIES) {
-                    return;
-                }
-                final User user = event.getUser();
-                final UUID userId = user != null ? user.getUUID() : null;
-                if (userId == null) {
-                    return;
-                }
-                final PlayerVisualState state = visualStateByPlayer.get(userId);
-                if (state == null || (state.spawnedByEntityId.isEmpty() && state.pendingSelfDestroys.isEmpty())) {
-                    return;
-                }
-                final @Nullable Player eventPlayer = event.getPlayer() instanceof Player player ? player : null;
-                if (packetType == PacketType.Play.Server.SPAWN_ENTITY) {
-                    if (event.isCancelled() || state.spawnedByEntityId.isEmpty()) {
-                        return;
-                    }
-                    final WrapperPlayServerSpawnEntity wrapper = new WrapperPlayServerSpawnEntity(event);
-                    handleOutgoingSpawnEntity(
-                            userId,
-                            eventPlayer,
-                            wrapper.getEntityId(),
-                            wrapper.getUUID(),
-                            false
-                    );
-                } else {
-                    final WrapperPlayServerDestroyEntities wrapper = new WrapperPlayServerDestroyEntities(event);
-                    handleOutgoingDestroyEntities(
-                            userId,
-                            eventPlayer,
-                            wrapper.getEntityIds(),
-                            event.isCancelled()
-                    );
-                }
+                handleOutgoingPacketSend(event);
             }
         };
         api.getEventManager().registerListener(interactListener);
@@ -575,6 +542,131 @@ public final class PacketEventsHologramService implements HologramService {
     void handleUserDisconnect(final UUID userId) {
         lastInteractMillisByPlayer.remove(userId);
         visualStateByPlayer.remove(userId);
+    }
+
+    void handleOutgoingPacketSend(final PacketSendEvent event) {
+        final var packetType = event.getPacketType();
+        if (packetType != PacketType.Play.Server.SPAWN_ENTITY
+                && packetType != PacketType.Play.Server.DESTROY_ENTITIES) {
+            return;
+        }
+        final User user = event.getUser();
+        final UUID userId = user != null ? user.getUUID() : null;
+        if (userId == null) {
+            return;
+        }
+        final PlayerVisualState state = visualStateByPlayer.get(userId);
+        if (state == null || (state.spawnedByEntityId.isEmpty() && state.pendingSelfDestroys.isEmpty())) {
+            return;
+        }
+        final @Nullable Player eventPlayer = event.getPlayer() instanceof Player player ? player : null;
+        if (packetType == PacketType.Play.Server.SPAWN_ENTITY) {
+            if (event.isCancelled() || state.spawnedByEntityId.isEmpty()) {
+                return;
+            }
+            handleOutgoingSpawnPacketSend(event, userId, eventPlayer, state);
+        } else {
+            final boolean cancelled = event.isCancelled();
+            if (cancelled && state.pendingSelfDestroys.isEmpty()) {
+                return;
+            }
+            handleOutgoingDestroyPacketSend(event, userId, eventPlayer, state, cancelled);
+        }
+    }
+
+    private void handleOutgoingSpawnPacketSend(
+            final PacketSendEvent event,
+            final UUID userId,
+            final @Nullable Player eventPlayer,
+            final PlayerVisualState state
+    ) {
+        final PacketWrapper<?> lastUsedWrapper = event.getLastUsedWrapper();
+        if (lastUsedWrapper instanceof WrapperPlayServerSpawnEntity wrapper) {
+            handleOutgoingSpawnEntity(
+                    userId,
+                    eventPlayer,
+                    wrapper.getEntityId(),
+                    wrapper.getUUID(),
+                    false
+            );
+            return;
+        }
+        final @Nullable Object buf = event.getByteBuf();
+        if (buf == null || !ByteBufHelper.isReadable(buf)) {
+            return;
+        }
+        final int entityId;
+        final Optional<UUID> packetUuid;
+        final int readerIndex = ByteBufHelper.readerIndex(buf);
+        try {
+            entityId = ByteBufHelper.readVarInt(buf);
+            if (state.spawnedByEntityId.get(entityId) == null) {
+                return;
+            }
+            final ServerVersion serverVersion = event.getServerVersion();
+            if (serverVersion != null && serverVersion.isOlderThan(ServerVersion.V_1_9)) {
+                packetUuid = Optional.empty();
+            } else {
+                if (ByteBufHelper.readableBytes(buf) < Long.BYTES * 2) {
+                    return;
+                }
+                final long mostSigBits = ByteBufHelper.readLong(buf);
+                final long leastSigBits = ByteBufHelper.readLong(buf);
+                packetUuid = Optional.of(new UUID(mostSigBits, leastSigBits));
+            }
+        } catch (final RuntimeException ignored) {
+            return;
+        } finally {
+            ByteBufHelper.readerIndex(buf, readerIndex);
+        }
+        handleOutgoingSpawnEntity(userId, eventPlayer, entityId, packetUuid, false);
+    }
+
+    private void handleOutgoingDestroyPacketSend(
+            final PacketSendEvent event,
+            final UUID userId,
+            final @Nullable Player eventPlayer,
+            final PlayerVisualState state,
+            final boolean cancelled
+    ) {
+        final PacketWrapper<?> lastUsedWrapper = event.getLastUsedWrapper();
+        if (lastUsedWrapper instanceof WrapperPlayServerDestroyEntities wrapper) {
+            handleOutgoingDestroyEntities(userId, eventPlayer, wrapper.getEntityIds(), cancelled);
+            return;
+        }
+        final ServerVersion serverVersion = event.getServerVersion();
+        if (serverVersion != null && serverVersion.isOlderThan(ServerVersion.V_1_18)) {
+            final WrapperPlayServerDestroyEntities wrapper = new WrapperPlayServerDestroyEntities(event);
+            handleOutgoingDestroyEntities(userId, eventPlayer, wrapper.getEntityIds(), cancelled);
+            return;
+        }
+        final @Nullable Object buf = event.getByteBuf();
+        if (buf == null || !ByteBufHelper.isReadable(buf)) {
+            return;
+        }
+        @Nullable Map<ClientEntitySet, Integer> affectedSets = null;
+        final int readerIndex = ByteBufHelper.readerIndex(buf);
+        try {
+            final int count = ByteBufHelper.readVarInt(buf);
+            if (count <= 0) {
+                return;
+            }
+            for (int i = 0; i < count; i++) {
+                if (!ByteBufHelper.isReadable(buf)) {
+                    break;
+                }
+                final int id = ByteBufHelper.readVarInt(buf);
+                affectedSets = processDestroyedEntityId(state, id, cancelled, affectedSets);
+                if (cancelled && state.pendingSelfDestroys.isEmpty()) {
+                    break;
+                }
+            }
+        } catch (final RuntimeException ignored) {
+            // Truncated or malformed buffer; stop reading while keeping already-processed entries consistent
+        } finally {
+            ByteBufHelper.readerIndex(buf, readerIndex);
+        }
+        scheduleDestroyCollisionRecoveries(userId, eventPlayer, state, affectedSets);
     }
 
     void handleOutgoingSpawnEntity(
@@ -620,36 +712,56 @@ public final class PacketEventsHologramService implements HologramService {
         if (state == null) {
             return;
         }
-        Map<ClientEntitySet, Integer> affectedSets = null;
+        @Nullable Map<ClientEntitySet, Integer> affectedSets = null;
         for (final int id : entityIds) {
-            if (consumeSelfDestroy(state, id)) {
-                continue;
-            }
-            if (cancelled) {
-                continue;
-            }
-            final ClientEntitySet set = state.spawnedByEntityId.get(id);
-            if (set != null && state.spawnedByEntityId.remove(id, set)) {
-                removeWorldEntityMapping(set.worldId(), id, set.aetheryteId());
-                recordCollidedId(set.worldId(), id);
-                recordPlayerCollidedId(state, id);
-                if (affectedSets == null) {
-                    affectedSets = new HashMap<>(4);
-                }
-                affectedSets.putIfAbsent(set, id);
-            }
+            affectedSets = processDestroyedEntityId(state, id, cancelled, affectedSets);
         }
-        if (affectedSets != null) {
-            for (final Map.Entry<ClientEntitySet, Integer> entry : affectedSets.entrySet()) {
-                scheduleCollisionRecovery(
-                        userId,
-                        eventPlayer,
-                        state,
-                        entry.getKey(),
-                        entry.getValue(),
-                        "DESTROY_ENTITIES"
-                );
+        scheduleDestroyCollisionRecoveries(userId, eventPlayer, state, affectedSets);
+    }
+
+    private @Nullable Map<ClientEntitySet, Integer> processDestroyedEntityId(
+            final PlayerVisualState state,
+            final int id,
+            final boolean cancelled,
+            @Nullable Map<ClientEntitySet, Integer> affectedSets
+    ) {
+        if (consumeSelfDestroy(state, id)) {
+            return affectedSets;
+        }
+        if (cancelled) {
+            return affectedSets;
+        }
+        final ClientEntitySet set = state.spawnedByEntityId.get(id);
+        if (set != null && state.spawnedByEntityId.remove(id, set)) {
+            removeWorldEntityMapping(set.worldId(), id, set.aetheryteId());
+            recordCollidedId(set.worldId(), id);
+            recordPlayerCollidedId(state, id);
+            if (affectedSets == null) {
+                affectedSets = new HashMap<>(4);
             }
+            affectedSets.putIfAbsent(set, id);
+        }
+        return affectedSets;
+    }
+
+    private void scheduleDestroyCollisionRecoveries(
+            final UUID userId,
+            final @Nullable Player eventPlayer,
+            final PlayerVisualState state,
+            final @Nullable Map<ClientEntitySet, Integer> affectedSets
+    ) {
+        if (affectedSets == null) {
+            return;
+        }
+        for (final Map.Entry<ClientEntitySet, Integer> entry : affectedSets.entrySet()) {
+            scheduleCollisionRecovery(
+                    userId,
+                    eventPlayer,
+                    state,
+                    entry.getKey(),
+                    entry.getValue(),
+                    "DESTROY_ENTITIES"
+            );
         }
     }
 
