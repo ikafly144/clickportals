@@ -18,14 +18,27 @@
 package net.sabafly.clickportals.visual;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 import com.github.retrooper.packetevents.PacketEvents;
 import com.github.retrooper.packetevents.PacketEventsAPI;
+import com.github.retrooper.packetevents.event.PacketSendEvent;
 import com.github.retrooper.packetevents.manager.server.ServerManager;
 import com.github.retrooper.packetevents.manager.server.ServerVersion;
+import com.github.retrooper.packetevents.netty.NettyManager;
+import com.github.retrooper.packetevents.netty.buffer.ByteBufAllocationOperator;
+import com.github.retrooper.packetevents.netty.buffer.ByteBufOperator;
+import com.github.retrooper.packetevents.netty.channel.ChannelOperator;
 import com.github.retrooper.packetevents.protocol.attribute.Attributes;
+import com.github.retrooper.packetevents.protocol.packettype.PacketType;
+import com.github.retrooper.packetevents.protocol.player.ClientVersion;
+import com.github.retrooper.packetevents.protocol.player.User;
 import com.github.retrooper.packetevents.protocol.world.Location;
 import com.github.retrooper.packetevents.resources.ResourceLocation;
 import com.github.retrooper.packetevents.settings.PacketEventsSettings;
@@ -38,11 +51,15 @@ import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerPl
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerUpdateAttributes;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerUpdateAttributes.Property;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerUpdateAttributes.PropertyModifier;
+import java.nio.charset.Charset;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
 import org.bukkit.GameMode;
 import org.bukkit.NamespacedKey;
 import org.bukkit.World;
@@ -53,6 +70,7 @@ import org.bukkit.util.Vector;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 class PacketEventsCastImmobilizeServiceTest {
@@ -334,5 +352,596 @@ class PacketEventsCastImmobilizeServiceTest {
         // Calling immobilize cleanly re-registers a new session
         service.immobilize(player);
         assertThat(service.isImmobilized(playerId)).isTrue();
+    }
+
+    @Test
+    void handlePacketSendSkipsDecodingWhenNoSessionIsActive() {
+        final User idleUser = mock(User.class);
+        when(idleUser.getUUID()).thenReturn(UUID.randomUUID());
+
+        for (final PacketType.Play.Server packetType : List.of(
+                PacketType.Play.Server.UPDATE_ATTRIBUTES,
+                PacketType.Play.Server.PLAYER_ABILITIES,
+                PacketType.Play.Server.ENTITY_VELOCITY
+        )) {
+            final PacketSendEvent event = mock(PacketSendEvent.class);
+            when(event.getUser()).thenReturn(idleUser);
+            when(event.getPacketType()).thenReturn(packetType);
+
+            service.handlePacketSend(event);
+
+            verify(event, never()).getByteBuf();
+            verify(event, never()).setLastUsedWrapper(any());
+            verify(event, never()).markForReEncode(anyBoolean());
+        }
+    }
+
+    @Test
+    void handlePacketSendSkipsDecodingForIdlePlayerWhenAnotherPlayerIsImmobilized() {
+        service.immobilize(player);
+
+        final User idleUser = mock(User.class);
+        when(idleUser.getUUID()).thenReturn(UUID.randomUUID());
+
+        for (final PacketType.Play.Server packetType : List.of(
+                PacketType.Play.Server.UPDATE_ATTRIBUTES,
+                PacketType.Play.Server.PLAYER_ABILITIES,
+                PacketType.Play.Server.ENTITY_VELOCITY
+        )) {
+            final PacketSendEvent event = mock(PacketSendEvent.class);
+            when(event.getUser()).thenReturn(idleUser);
+            when(event.getPacketType()).thenReturn(packetType);
+
+            service.handlePacketSend(event);
+
+            verify(event, never()).getByteBuf();
+            verify(event, never()).setLastUsedWrapper(any());
+            verify(event, never()).markForReEncode(anyBoolean());
+        }
+    }
+
+    @Test
+    void handlePacketSendExitsSafelyForNullUserOrNullUuid() {
+        service.immobilize(player);
+
+        final PacketSendEvent nullUserEvent = mock(PacketSendEvent.class);
+        when(nullUserEvent.getUser()).thenReturn(null);
+        when(nullUserEvent.getPacketType()).thenReturn(PacketType.Play.Server.ENTITY_VELOCITY);
+        service.handlePacketSend(nullUserEvent);
+        verify(nullUserEvent, never()).getByteBuf();
+        verify(nullUserEvent, never()).markForReEncode(anyBoolean());
+
+        final User nullUuidUser = mock(User.class);
+        when(nullUuidUser.getUUID()).thenReturn(null);
+        final PacketSendEvent nullUuidEvent = mock(PacketSendEvent.class);
+        when(nullUuidEvent.getUser()).thenReturn(nullUuidUser);
+        when(nullUuidEvent.getPacketType()).thenReturn(PacketType.Play.Server.UPDATE_ATTRIBUTES);
+        service.handlePacketSend(nullUuidEvent);
+        verify(nullUuidEvent, never()).getByteBuf();
+        verify(nullUuidEvent, never()).markForReEncode(anyBoolean());
+    }
+
+    @Test
+    void handlePacketSendStillProcessesActiveSessionPackets() {
+        service.immobilize(player);
+
+        final User activeUser = mock(User.class);
+        when(activeUser.getUUID()).thenReturn(playerId);
+        final PacketSendEvent teleportEvent = mock(PacketSendEvent.class);
+        when(teleportEvent.getUser()).thenReturn(activeUser);
+        when(teleportEvent.getPacketType()).thenReturn(PacketType.Play.Server.PLAYER_POSITION_AND_LOOK);
+
+        service.handlePacketSend(teleportEvent);
+
+        final Location displaced = new Location(new Vector3d(15.0, 65.0, -15.0), 0.0f, 0.0f);
+        assertThat(service.clampClientPosition(playerId, displaced)).isFalse();
+        assertThat(displaced.getPosition()).isEqualTo(new Vector3d(15.0, 65.0, -15.0));
+    }
+
+    @Test
+    @Tag("performance")
+    void benchmarkHandlePacketSendForIdlePlayersWithZeroAndOneActiveCast() {
+        final AtomicLong bufferReadCount = new AtomicLong();
+        final CountingByteBufOperator byteBufOperator = new CountingByteBufOperator(bufferReadCount);
+        final NettyManager nettyManager = new NettyManager() {
+            @Override
+            public ChannelOperator getChannelOperator() {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public ByteBufOperator getByteBufOperator() {
+                return byteBufOperator;
+            }
+
+            @Override
+            public ByteBufAllocationOperator getByteBufAllocationOperator() {
+                throw new UnsupportedOperationException();
+            }
+        };
+        final PacketEventsAPI<?> benchApi = mock(PacketEventsAPI.class, withSettings().stubOnly());
+        final ServerManager benchServerManager = mock(ServerManager.class, withSettings().stubOnly());
+        when(benchServerManager.getVersion()).thenReturn(ServerVersion.getLatest());
+        when(benchApi.getSettings()).thenReturn(new PacketEventsSettings());
+        when(benchApi.getServerManager()).thenReturn(benchServerManager);
+        when(benchApi.getLogManager()).thenReturn(mock(LogManager.class, withSettings().stubOnly()));
+        when(benchApi.getNettyManager()).thenReturn(nettyManager);
+        PacketEvents.setAPI(benchApi);
+
+        final ServerVersion serverVersion = ServerVersion.getLatest();
+        final ClientVersion clientVersion = serverVersion.toClientVersion();
+
+        final byte[] velocityPayload = serializePacket(
+                new WrapperPlayServerEntityVelocity(999, new Vector3d(0.25, 0.35, -0.15)),
+                serverVersion,
+                clientVersion
+        );
+        final byte[] attributesPayload = serializePacket(
+                new WrapperPlayServerUpdateAttributes(999, List.of(
+                        new Property(Attributes.MOVEMENT_SPEED, 0.1, List.of(
+                                new PropertyModifier(
+                                        new ResourceLocation("test", "swiftness"),
+                                        0.2,
+                                        PropertyModifier.Operation.ADDITION
+                                )
+                        )),
+                        new Property(Attributes.JUMP_STRENGTH, 0.42, List.of())
+                )),
+                serverVersion,
+                clientVersion
+        );
+
+        final User idleUser = mock(User.class, withSettings().stubOnly());
+        when(idleUser.getUUID()).thenReturn(UUID.randomUUID());
+        when(idleUser.getClientVersion()).thenReturn(clientVersion);
+
+        final ByteArrayBuf velocityBuf = new ByteArrayBuf(velocityPayload);
+        final ByteArrayBuf attributesBuf = new ByteArrayBuf(attributesPayload);
+
+        final PacketSendEvent velocityEvent = mockSendEvent(
+                idleUser, PacketType.Play.Server.ENTITY_VELOCITY, serverVersion, clientVersion, velocityBuf, bufferReadCount
+        );
+        final PacketSendEvent attributesEvent = mockSendEvent(
+                idleUser, PacketType.Play.Server.UPDATE_ATTRIBUTES, serverVersion, clientVersion, attributesBuf, bufferReadCount
+        );
+
+        final int warmupIterations = 2_000;
+        final int batchPairs = 50_000;
+
+        // Scenario 1: Zero active casts
+        for (int i = 0; i < warmupIterations; i++) {
+            velocityBuf.resetForRead();
+            attributesBuf.resetForRead();
+            service.handlePacketSend(velocityEvent);
+            service.handlePacketSend(attributesEvent);
+        }
+        bufferReadCount.set(0L);
+        final long zeroCastStartNs = System.nanoTime();
+        for (int i = 0; i < batchPairs; i++) {
+            velocityBuf.resetForRead();
+            attributesBuf.resetForRead();
+            service.handlePacketSend(velocityEvent);
+            service.handlePacketSend(attributesEvent);
+        }
+        final long zeroCastElapsedNs = System.nanoTime() - zeroCastStartNs;
+        final long zeroCastBufferReads = bufferReadCount.get();
+
+        // Scenario 2: One unrelated active cast
+        service.immobilize(player);
+        for (int i = 0; i < warmupIterations; i++) {
+            velocityBuf.resetForRead();
+            attributesBuf.resetForRead();
+            service.handlePacketSend(velocityEvent);
+            service.handlePacketSend(attributesEvent);
+        }
+        bufferReadCount.set(0L);
+        final long oneCastStartNs = System.nanoTime();
+        for (int i = 0; i < batchPairs; i++) {
+            velocityBuf.resetForRead();
+            attributesBuf.resetForRead();
+            service.handlePacketSend(velocityEvent);
+            service.handlePacketSend(attributesEvent);
+        }
+        final long oneCastElapsedNs = System.nanoTime() - oneCastStartNs;
+        final long oneCastBufferReads = bufferReadCount.get();
+
+        System.out.printf(
+                Locale.US,
+                "[handlePacketSend idle batch=%d events] zeroActiveCasts: %.3f ms, bufferReads=%d | oneUnrelatedCast: %.3f ms, bufferReads=%d%n",
+                batchPairs * 2,
+                zeroCastElapsedNs / 1_000_000.0,
+                zeroCastBufferReads,
+                oneCastElapsedNs / 1_000_000.0,
+                oneCastBufferReads
+        );
+
+        assertThat(zeroCastBufferReads).isZero();
+        assertThat(oneCastBufferReads).isZero();
+    }
+
+    private static byte[] serializePacket(
+            final PacketWrapper<?> wrapper,
+            final ServerVersion serverVersion,
+            final ClientVersion clientVersion
+    ) {
+        final ByteArrayBuf out = new ByteArrayBuf(256);
+        wrapper.setServerVersion(serverVersion);
+        wrapper.setClientVersion(clientVersion);
+        wrapper.buffer = out;
+        wrapper.write();
+        return out.toWrittenBytes();
+    }
+
+    private static PacketSendEvent mockSendEvent(
+            final User user,
+            final PacketType.Play.Server packetType,
+            final ServerVersion serverVersion,
+            final ClientVersion clientVersion,
+            final ByteArrayBuf buf,
+            final AtomicLong bufferReadCount
+    ) {
+        final int packetId = packetType.getId(clientVersion);
+        final PacketSendEvent event = mock(PacketSendEvent.class, withSettings().stubOnly());
+        when(event.getUser()).thenReturn(user);
+        when(event.getPacketType()).thenReturn(packetType);
+        when(event.getPacketId()).thenReturn(packetId);
+        when(event.getServerVersion()).thenReturn(serverVersion);
+        when(event.getByteBuf()).thenAnswer(invocation -> {
+            bufferReadCount.incrementAndGet();
+            return buf;
+        });
+        return event;
+    }
+
+    private static final class ByteArrayBuf {
+        private byte[] data;
+        private int readerIndex;
+        private int writerIndex;
+        private int markedReaderIndex;
+        private int markedWriterIndex;
+
+        ByteArrayBuf(final int initialCapacity) {
+            this.data = new byte[initialCapacity];
+        }
+
+        ByteArrayBuf(final byte[] payload) {
+            this.data = payload.clone();
+            this.writerIndex = payload.length;
+        }
+
+        void resetForRead() {
+            this.readerIndex = 0;
+        }
+
+        byte[] toWrittenBytes() {
+            return Arrays.copyOf(data, writerIndex);
+        }
+
+        void ensureWritable(final int bytes) {
+            if (writerIndex + bytes > data.length) {
+                data = Arrays.copyOf(data, Math.max(data.length * 2, writerIndex + bytes));
+            }
+        }
+    }
+
+    private static final class CountingByteBufOperator implements ByteBufOperator {
+        private final AtomicLong readCount;
+
+        CountingByteBufOperator(final AtomicLong readCount) {
+            this.readCount = readCount;
+        }
+
+        private static ByteArrayBuf buf(final Object buffer) {
+            return (ByteArrayBuf) buffer;
+        }
+
+        @Override
+        public int capacity(final Object buffer) {
+            return buf(buffer).data.length;
+        }
+
+        @Override
+        public Object capacity(final Object buffer, final int capacity) {
+            final ByteArrayBuf b = buf(buffer);
+            b.data = Arrays.copyOf(b.data, capacity);
+            return b;
+        }
+
+        @Override
+        public int readerIndex(final Object buffer) {
+            return buf(buffer).readerIndex;
+        }
+
+        @Override
+        public Object readerIndex(final Object buffer, final int readerIndex) {
+            buf(buffer).readerIndex = readerIndex;
+            return buffer;
+        }
+
+        @Override
+        public int writerIndex(final Object buffer) {
+            return buf(buffer).writerIndex;
+        }
+
+        @Override
+        public Object writerIndex(final Object buffer, final int writerIndex) {
+            buf(buffer).writerIndex = writerIndex;
+            return buffer;
+        }
+
+        @Override
+        public int readableBytes(final Object buffer) {
+            final ByteArrayBuf b = buf(buffer);
+            return b.writerIndex - b.readerIndex;
+        }
+
+        @Override
+        public int writableBytes(final Object buffer) {
+            final ByteArrayBuf b = buf(buffer);
+            return b.data.length - b.writerIndex;
+        }
+
+        @Override
+        public Object clear(final Object buffer) {
+            final ByteArrayBuf b = buf(buffer);
+            b.readerIndex = 0;
+            b.writerIndex = 0;
+            return b;
+        }
+
+        @Override
+        public byte readByte(final Object buffer) {
+            readCount.incrementAndGet();
+            final ByteArrayBuf b = buf(buffer);
+            return b.data[b.readerIndex++];
+        }
+
+        @Override
+        public short readShort(final Object buffer) {
+            readCount.incrementAndGet();
+            final ByteArrayBuf b = buf(buffer);
+            final int v = ((b.data[b.readerIndex] & 0xFF) << 8) | (b.data[b.readerIndex + 1] & 0xFF);
+            b.readerIndex += 2;
+            return (short) v;
+        }
+
+        @Override
+        public int readMedium(final Object buffer) {
+            readCount.incrementAndGet();
+            final ByteArrayBuf b = buf(buffer);
+            final int v = ((b.data[b.readerIndex] & 0xFF) << 16)
+                    | ((b.data[b.readerIndex + 1] & 0xFF) << 8)
+                    | (b.data[b.readerIndex + 2] & 0xFF);
+            b.readerIndex += 3;
+            return v;
+        }
+
+        @Override
+        public int readInt(final Object buffer) {
+            readCount.incrementAndGet();
+            final ByteArrayBuf b = buf(buffer);
+            final int v = ((b.data[b.readerIndex] & 0xFF) << 24)
+                    | ((b.data[b.readerIndex + 1] & 0xFF) << 16)
+                    | ((b.data[b.readerIndex + 2] & 0xFF) << 8)
+                    | (b.data[b.readerIndex + 3] & 0xFF);
+            b.readerIndex += 4;
+            return v;
+        }
+
+        @Override
+        public long readUnsignedInt(final Object buffer) {
+            return Integer.toUnsignedLong(readInt(buffer));
+        }
+
+        @Override
+        public long readLong(final Object buffer) {
+            readCount.incrementAndGet();
+            final ByteArrayBuf b = buf(buffer);
+            long v = 0L;
+            for (int i = 0; i < 8; i++) {
+                v = (v << 8) | (b.data[b.readerIndex++] & 0xFFL);
+            }
+            return v;
+        }
+
+        @Override
+        public void writeByte(final Object buffer, final int value) {
+            final ByteArrayBuf b = buf(buffer);
+            b.ensureWritable(1);
+            b.data[b.writerIndex++] = (byte) value;
+        }
+
+        @Override
+        public void writeShort(final Object buffer, final int value) {
+            final ByteArrayBuf b = buf(buffer);
+            b.ensureWritable(2);
+            b.data[b.writerIndex++] = (byte) (value >>> 8);
+            b.data[b.writerIndex++] = (byte) value;
+        }
+
+        @Override
+        public void writeShortLE(final Object buffer, final int value) {
+            final ByteArrayBuf b = buf(buffer);
+            b.ensureWritable(2);
+            b.data[b.writerIndex++] = (byte) value;
+            b.data[b.writerIndex++] = (byte) (value >>> 8);
+        }
+
+        @Override
+        public void writeMedium(final Object buffer, final int value) {
+            final ByteArrayBuf b = buf(buffer);
+            b.ensureWritable(3);
+            b.data[b.writerIndex++] = (byte) (value >>> 16);
+            b.data[b.writerIndex++] = (byte) (value >>> 8);
+            b.data[b.writerIndex++] = (byte) value;
+        }
+
+        @Override
+        public void writeInt(final Object buffer, final int value) {
+            final ByteArrayBuf b = buf(buffer);
+            b.ensureWritable(4);
+            b.data[b.writerIndex++] = (byte) (value >>> 24);
+            b.data[b.writerIndex++] = (byte) (value >>> 16);
+            b.data[b.writerIndex++] = (byte) (value >>> 8);
+            b.data[b.writerIndex++] = (byte) value;
+        }
+
+        @Override
+        public void writeLong(final Object buffer, final long value) {
+            final ByteArrayBuf b = buf(buffer);
+            b.ensureWritable(8);
+            for (int i = 7; i >= 0; i--) {
+                b.data[b.writerIndex++] = (byte) (value >>> (i * 8));
+            }
+        }
+
+        @Override
+        public Object getBytes(final Object buffer, final int index, final byte[] destination) {
+            readCount.incrementAndGet();
+            System.arraycopy(buf(buffer).data, index, destination, 0, destination.length);
+            return buffer;
+        }
+
+        @Override
+        public short getUnsignedByte(final Object buffer, final int index) {
+            readCount.incrementAndGet();
+            return (short) (buf(buffer).data[index] & 0xFF);
+        }
+
+        @Override
+        public boolean isReadable(final Object buffer) {
+            return readableBytes(buffer) > 0;
+        }
+
+        @Override
+        public Object copy(final Object buffer) {
+            return new ByteArrayBuf(buf(buffer).toWrittenBytes());
+        }
+
+        @Override
+        public Object duplicate(final Object buffer) {
+            return copy(buffer);
+        }
+
+        @Override
+        public boolean hasArray(final Object buffer) {
+            return true;
+        }
+
+        @Override
+        public byte[] array(final Object buffer) {
+            return buf(buffer).data;
+        }
+
+        @Override
+        public Object retain(final Object buffer) {
+            return buffer;
+        }
+
+        @Override
+        public Object retainedDuplicate(final Object buffer) {
+            return copy(buffer);
+        }
+
+        @Override
+        public Object readSlice(final Object buffer, final int length) {
+            final byte[] slice = new byte[length];
+            readBytes(buffer, slice);
+            return new ByteArrayBuf(slice);
+        }
+
+        @Override
+        public Object readBytes(final Object buffer, final byte[] destination, final int destinationIndex, final int length) {
+            readCount.incrementAndGet();
+            final ByteArrayBuf b = buf(buffer);
+            System.arraycopy(b.data, b.readerIndex, destination, destinationIndex, length);
+            b.readerIndex += length;
+            return buffer;
+        }
+
+        @Override
+        public Object readBytes(final Object buffer, final int length) {
+            return readSlice(buffer, length);
+        }
+
+        @Override
+        public void readBytes(final Object buffer, final byte[] destination) {
+            readBytes(buffer, destination, 0, destination.length);
+        }
+
+        @Override
+        public Object writeBytes(final Object buffer, final Object src) {
+            final ByteArrayBuf s = buf(src);
+            return writeBytes(buffer, s.data, s.readerIndex, s.writerIndex - s.readerIndex);
+        }
+
+        @Override
+        public Object writeBytes(final Object buffer, final byte[] bytes) {
+            return writeBytes(buffer, bytes, 0, bytes.length);
+        }
+
+        @Override
+        public Object writeBytes(final Object buffer, final byte[] bytes, final int offset, final int length) {
+            final ByteArrayBuf b = buf(buffer);
+            b.ensureWritable(length);
+            System.arraycopy(bytes, offset, b.data, b.writerIndex, length);
+            b.writerIndex += length;
+            return buffer;
+        }
+
+        @Override
+        public boolean release(final Object buffer) {
+            return true;
+        }
+
+        @Override
+        public int refCnt(final Object buffer) {
+            return 1;
+        }
+
+        @Override
+        public Object skipBytes(final Object buffer, final int length) {
+            buf(buffer).readerIndex += length;
+            return buffer;
+        }
+
+        @Override
+        public String toString(final Object buffer, final int index, final int length, final Charset charset) {
+            readCount.incrementAndGet();
+            return new String(buf(buffer).data, index, length, charset);
+        }
+
+        @Override
+        public Object markReaderIndex(final Object buffer) {
+            final ByteArrayBuf b = buf(buffer);
+            b.markedReaderIndex = b.readerIndex;
+            return b;
+        }
+
+        @Override
+        public Object resetReaderIndex(final Object buffer) {
+            final ByteArrayBuf b = buf(buffer);
+            b.readerIndex = b.markedReaderIndex;
+            return b;
+        }
+
+        @Override
+        public Object markWriterIndex(final Object buffer) {
+            final ByteArrayBuf b = buf(buffer);
+            b.markedWriterIndex = b.writerIndex;
+            return b;
+        }
+
+        @Override
+        public Object resetWriterIndex(final Object buffer) {
+            final ByteArrayBuf b = buf(buffer);
+            b.writerIndex = b.markedWriterIndex;
+            return b;
+        }
+
+        @Override
+        public Object allocateNewBuffer(final Object buffer) {
+            return new ByteArrayBuf(256);
+        }
     }
 }
