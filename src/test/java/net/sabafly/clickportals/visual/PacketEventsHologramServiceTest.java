@@ -18,7 +18,11 @@
 package net.sabafly.clickportals.visual;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.github.retrooper.packetevents.PacketEvents;
@@ -26,11 +30,20 @@ import com.github.retrooper.packetevents.PacketEventsAPI;
 import com.github.retrooper.packetevents.event.EventManager;
 import com.github.retrooper.packetevents.event.PacketListenerCommon;
 import com.github.retrooper.packetevents.event.PacketListenerPriority;
+import com.github.retrooper.packetevents.event.PacketSendEvent;
 import com.github.retrooper.packetevents.manager.server.ServerManager;
 import com.github.retrooper.packetevents.manager.server.ServerVersion;
+import com.github.retrooper.packetevents.netty.buffer.ByteBufHelper;
+import com.github.retrooper.packetevents.protocol.ConnectionState;
+import com.github.retrooper.packetevents.protocol.entity.type.EntityTypes;
+import com.github.retrooper.packetevents.protocol.packettype.PacketType;
+import com.github.retrooper.packetevents.protocol.packettype.PacketTypeCommon;
 import com.github.retrooper.packetevents.protocol.player.InteractionHand;
+import com.github.retrooper.packetevents.protocol.player.User;
+import com.github.retrooper.packetevents.protocol.player.UserProfile;
 import com.github.retrooper.packetevents.settings.PacketEventsSettings;
 import com.github.retrooper.packetevents.util.LogManager;
+import com.github.retrooper.packetevents.util.Vector3d;
 import com.github.retrooper.packetevents.wrapper.PacketWrapper;
 import com.github.retrooper.packetevents.wrapper.play.client.WrapperPlayClientInteractEntity.InteractAction;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerDestroyEntities;
@@ -84,6 +97,7 @@ class PacketEventsHologramServiceTest {
         when(mockApi.getSettings()).thenReturn(new PacketEventsSettings());
         when(mockApi.getServerManager()).thenReturn(mockServerManager);
         when(mockApi.getEventManager()).thenReturn(mockEventManager);
+        when(mockApi.getNettyManager()).thenReturn(TestPacketBuffers.createNettyManager());
         when(mockApi.getLogManager()).thenReturn(mock(LogManager.class));
         PacketEvents.setAPI(mockApi);
     }
@@ -1047,5 +1061,349 @@ class PacketEventsHologramServiceTest {
                 playerB.getUniqueId(), playerB, 805, InteractAction.INTERACT_AT, InteractionHand.MAIN_HAND))
                 .isFalse();
         assertThat(destroyedIdsFor(packetsB, playerB)).contains(803, 804, 805);
+    }
+
+    private static PacketSendEvent mockPacketSendEvent(
+            final PacketTypeCommon packetType,
+            final Player player,
+            final @Nullable Object byteBuf,
+            final ServerVersion serverVersion,
+            final boolean cancelled,
+            final @Nullable PacketWrapper<?> lastUsedWrapper
+    ) {
+        final User user = new User(
+                new Object(),
+                ConnectionState.PLAY,
+                serverVersion.toClientVersion(),
+                new UserProfile(player.getUniqueId(), "TestPlayer")
+        );
+        final PacketSendEvent event = mock(PacketSendEvent.class);
+        when(event.getPacketType()).thenReturn(packetType);
+        when(event.getUser()).thenReturn(user);
+        when(event.getPlayer()).thenReturn(player);
+        when(event.getByteBuf()).thenReturn(byteBuf);
+        when(event.getServerVersion()).thenReturn(serverVersion);
+        when(event.isCancelled()).thenReturn(cancelled);
+        doReturn(lastUsedWrapper).when(event).getLastUsedWrapper();
+        return event;
+    }
+
+    private static TestPacketBuffers.HeapByteBuf prefixedBuffer(final int prefixBytes) {
+        final TestPacketBuffers.HeapByteBuf buf = TestPacketBuffers.buffer();
+        for (int i = 0; i < prefixBytes; i++) {
+            buf.writeByte(0x7F);
+        }
+        buf.readerIndex(prefixBytes);
+        return buf;
+    }
+
+    @Test
+    void monitorPacketSendSkipsUnrelatedSpawnAndDestroyWithoutDecodingOrMovingReaderIndex() {
+        final World world = mockWorld(UUID.randomUUID(), "world");
+        final Player player = mockPlayer(UUID.randomUUID(), world);
+        final AtomicInteger counter = new AtomicInteger(100);
+        final TestHarness harness = new TestHarness(w -> counter.getAndIncrement(), id -> false, false);
+        harness.onlinePlayers.add(player);
+
+        final Aetheryte aetheryte = createAetheryte(UUID.randomUUID(), "Hub", world, 10);
+        harness.service.showAetheryte(aetheryte);
+        harness.sentPackets.clear();
+
+        // Unrelated SPAWN_ENTITY buffer containing only the leading VarInt entity ID (would fail if full wrapper decoded)
+        final TestPacketBuffers.HeapByteBuf spawnBuf = prefixedBuffer(3);
+        ByteBufHelper.writeVarInt(spawnBuf, 99_999);
+        final PacketSendEvent spawnEvent = mockPacketSendEvent(
+                PacketType.Play.Server.SPAWN_ENTITY,
+                player,
+                spawnBuf,
+                ServerVersion.getLatest(),
+                false,
+                null
+        );
+
+        harness.service.handleOutgoingPacketSend(spawnEvent);
+        assertThat(spawnBuf.readerIndex()).isEqualTo(3);
+        assertThat(harness.sentPackets).isEmpty();
+        verify(spawnEvent, never()).setLastUsedWrapper(any());
+
+        // Unrelated DESTROY_ENTITIES buffer with non-zero initial readerIndex
+        final TestPacketBuffers.HeapByteBuf destroyBuf = prefixedBuffer(2);
+        ByteBufHelper.writeVarInt(destroyBuf, 3);
+        ByteBufHelper.writeVarInt(destroyBuf, 88_881);
+        ByteBufHelper.writeVarInt(destroyBuf, 88_882);
+        ByteBufHelper.writeVarInt(destroyBuf, 88_883);
+        final PacketSendEvent destroyEvent = mockPacketSendEvent(
+                PacketType.Play.Server.DESTROY_ENTITIES,
+                player,
+                destroyBuf,
+                ServerVersion.getLatest(),
+                false,
+                null
+        );
+
+        harness.service.handleOutgoingPacketSend(destroyEvent);
+        assertThat(destroyBuf.readerIndex()).isEqualTo(2);
+        assertThat(harness.sentPackets).isEmpty();
+        verify(destroyEvent, never()).setLastUsedWrapper(any());
+    }
+
+    @Test
+    void monitorPacketSendReusesLastUsedWrapperForSpawnAndDestroy() {
+        final World world = mockWorld(UUID.randomUUID(), "world");
+        final Player player = mockPlayer(UUID.randomUUID(), world);
+        final AtomicInteger counter = new AtomicInteger(100);
+        final TestHarness harness = new TestHarness(w -> counter.getAndIncrement(), id -> false, false);
+        harness.onlinePlayers.add(player);
+
+        final Aetheryte aetheryte = createAetheryte(UUID.randomUUID(), "Hub", world, 10);
+        harness.service.showAetheryte(aetheryte);
+        harness.sentPackets.clear();
+
+        // Earlier listener decoded SPAWN_ENTITY and modified entityId to colliding 102; raw buffer has unrelated ID 777
+        final TestPacketBuffers.HeapByteBuf staleSpawnBuf = prefixedBuffer(1);
+        ByteBufHelper.writeVarInt(staleSpawnBuf, 777);
+        final WrapperPlayServerSpawnEntity reusedSpawn = new WrapperPlayServerSpawnEntity(
+                102,
+                Optional.of(UUID.randomUUID()),
+                EntityTypes.ZOMBIE,
+                new Vector3d(0.0, 64.0, 0.0),
+                0.0f,
+                0.0f,
+                0.0f,
+                0,
+                Optional.empty()
+        );
+        final PacketSendEvent spawnEvent = mockPacketSendEvent(
+                PacketType.Play.Server.SPAWN_ENTITY,
+                player,
+                staleSpawnBuf,
+                ServerVersion.getLatest(),
+                false,
+                reusedSpawn
+        );
+
+        harness.service.handleOutgoingPacketSend(spawnEvent);
+        assertThat(staleSpawnBuf.readerIndex()).isEqualTo(1);
+        assertThat(destroyedIdsFor(harness.sentPackets, player)).containsExactlyInAnyOrder(100, 101);
+        assertThat(spawnsFor(harness.sentPackets, player))
+                .extracting(WrapperPlayServerSpawnEntity::getEntityId)
+                .containsExactly(103, 104, 105);
+        verify(spawnEvent, never()).getByteBuf();
+        verify(spawnEvent, never()).setLastUsedWrapper(any());
+
+        // Earlier listener decoded DESTROY_ENTITIES containing newly spawned 105; raw buffer is null
+        harness.sentPackets.clear();
+        final WrapperPlayServerDestroyEntities reusedDestroy = new WrapperPlayServerDestroyEntities(105);
+        final PacketSendEvent destroyEvent = mockPacketSendEvent(
+                PacketType.Play.Server.DESTROY_ENTITIES,
+                player,
+                null,
+                ServerVersion.getLatest(),
+                false,
+                reusedDestroy
+        );
+
+        harness.service.handleOutgoingPacketSend(destroyEvent);
+        assertThat(destroyedIdsFor(harness.sentPackets, player)).containsExactlyInAnyOrder(103, 104);
+        assertThat(spawnsFor(harness.sentPackets, player))
+                .extracting(WrapperPlayServerSpawnEntity::getEntityId)
+                .containsExactly(106, 107, 108);
+        verify(destroyEvent, never()).getByteBuf();
+        verify(destroyEvent, never()).setLastUsedWrapper(any());
+    }
+
+    @Test
+    void monitorPacketSendDetectsSpawnCollisionAndIgnoresOwnSpawnFromRawBuffer() {
+        final World world = mockWorld(UUID.randomUUID(), "world");
+        final Player player = mockPlayer(UUID.randomUUID(), world);
+        final AtomicInteger counter = new AtomicInteger(100);
+        final TestHarness harness = new TestHarness(w -> counter.getAndIncrement(), id -> false, false);
+        harness.onlinePlayers.add(player);
+
+        final Aetheryte aetheryte = createAetheryte(UUID.randomUUID(), "Hub", world, 10);
+        harness.service.showAetheryte(aetheryte);
+        final List<WrapperPlayServerSpawnEntity> initialSpawns = spawnsFor(harness.sentPackets, player);
+        final UUID ownInteractionUuid = initialSpawns.get(2).getUUID().orElseThrow();
+        harness.sentPackets.clear();
+
+        // Own SPAWN_ENTITY in raw buffer (ID 102 + matching child UUID) must NOT trigger recovery
+        final TestPacketBuffers.HeapByteBuf ownSpawnBuf = prefixedBuffer(4);
+        ByteBufHelper.writeVarInt(ownSpawnBuf, 102);
+        ByteBufHelper.writeLong(ownSpawnBuf, ownInteractionUuid.getMostSignificantBits());
+        ByteBufHelper.writeLong(ownSpawnBuf, ownInteractionUuid.getLeastSignificantBits());
+        final PacketSendEvent ownSpawnEvent = mockPacketSendEvent(
+                PacketType.Play.Server.SPAWN_ENTITY,
+                player,
+                ownSpawnBuf,
+                ServerVersion.getLatest(),
+                false,
+                null
+        );
+
+        harness.service.handleOutgoingPacketSend(ownSpawnEvent);
+        assertThat(ownSpawnBuf.readerIndex()).isEqualTo(4);
+        assertThat(harness.sentPackets).isEmpty();
+        verify(ownSpawnEvent, never()).setLastUsedWrapper(any());
+
+        // External SPAWN_ENTITY in raw buffer (ID 102 + different UUID) must trigger recovery
+        final UUID externalUuid = UUID.randomUUID();
+        final TestPacketBuffers.HeapByteBuf externalSpawnBuf = prefixedBuffer(2);
+        ByteBufHelper.writeVarInt(externalSpawnBuf, 102);
+        ByteBufHelper.writeLong(externalSpawnBuf, externalUuid.getMostSignificantBits());
+        ByteBufHelper.writeLong(externalSpawnBuf, externalUuid.getLeastSignificantBits());
+        final PacketSendEvent externalSpawnEvent = mockPacketSendEvent(
+                PacketType.Play.Server.SPAWN_ENTITY,
+                player,
+                externalSpawnBuf,
+                ServerVersion.getLatest(),
+                false,
+                null
+        );
+
+        harness.service.handleOutgoingPacketSend(externalSpawnEvent);
+        assertThat(externalSpawnBuf.readerIndex()).isEqualTo(2);
+        assertThat(destroyedIdsFor(harness.sentPackets, player)).containsExactlyInAnyOrder(100, 101);
+        assertThat(spawnsFor(harness.sentPackets, player))
+                .extracting(WrapperPlayServerSpawnEntity::getEntityId)
+                .containsExactly(103, 104, 105);
+        verify(externalSpawnEvent, never()).setLastUsedWrapper(any());
+    }
+
+    @Test
+    void monitorPacketSendStreamsDestroyEntitiesForSelfDestroyCancelledAndExternalCollision() {
+        final World world = mockWorld(UUID.randomUUID(), "world");
+        final Player player = mockPlayer(UUID.randomUUID(), world);
+        final AtomicInteger counter = new AtomicInteger(200);
+        final TestHarness harness = new TestHarness(w -> counter.getAndIncrement(), id -> false, false);
+        harness.onlinePlayers.add(player);
+
+        final Aetheryte aetheryte = createAetheryte(UUID.randomUUID(), "Hub", world, 10);
+        harness.service.showAetheryte(aetheryte);
+
+        // Cancelled DESTROY_ENTITIES when pendingSelfDestroys is empty returns early without reading buffer
+        harness.sentPackets.clear();
+        final PacketSendEvent cancelledNoSelfDestroy = mockPacketSendEvent(
+                PacketType.Play.Server.DESTROY_ENTITIES,
+                player,
+                TestPacketBuffers.buffer(),
+                ServerVersion.getLatest(),
+                true,
+                null
+        );
+        harness.service.handleOutgoingPacketSend(cancelledNoSelfDestroy);
+        verify(cancelledNoSelfDestroy, never()).getByteBuf();
+        verify(cancelledNoSelfDestroy, never()).setLastUsedWrapper(any());
+        assertThat(harness.sentPackets).isEmpty();
+
+        // refreshPlayer queues pendingSelfDestroys for 200, 201, 202; streaming our own destroy consumes them
+        harness.service.refreshPlayer(player, List.of(aetheryte));
+        harness.sentPackets.clear();
+        final TestPacketBuffers.HeapByteBuf selfDestroyBuf = prefixedBuffer(3);
+        ByteBufHelper.writeVarInt(selfDestroyBuf, 3);
+        ByteBufHelper.writeVarInt(selfDestroyBuf, 200);
+        ByteBufHelper.writeVarInt(selfDestroyBuf, 201);
+        ByteBufHelper.writeVarInt(selfDestroyBuf, 202);
+        final PacketSendEvent selfDestroyEvent = mockPacketSendEvent(
+                PacketType.Play.Server.DESTROY_ENTITIES,
+                player,
+                selfDestroyBuf,
+                ServerVersion.getLatest(),
+                false,
+                null
+        );
+        harness.service.handleOutgoingPacketSend(selfDestroyEvent);
+        assertThat(selfDestroyBuf.readerIndex()).isEqualTo(3);
+        assertThat(harness.sentPackets).isEmpty();
+        verify(selfDestroyEvent, never()).setLastUsedWrapper(any());
+
+        // External DESTROY_ENTITIES with unrelated IDs and hologram ID 202 triggers recovery
+        final TestPacketBuffers.HeapByteBuf externalDestroyBuf = prefixedBuffer(1);
+        ByteBufHelper.writeVarInt(externalDestroyBuf, 3);
+        ByteBufHelper.writeVarInt(externalDestroyBuf, 99_991);
+        ByteBufHelper.writeVarInt(externalDestroyBuf, 202);
+        ByteBufHelper.writeVarInt(externalDestroyBuf, 99_992);
+        final PacketSendEvent externalDestroyEvent = mockPacketSendEvent(
+                PacketType.Play.Server.DESTROY_ENTITIES,
+                player,
+                externalDestroyBuf,
+                ServerVersion.getLatest(),
+                false,
+                null
+        );
+        harness.service.handleOutgoingPacketSend(externalDestroyEvent);
+        assertThat(externalDestroyBuf.readerIndex()).isEqualTo(1);
+        assertThat(destroyedIdsFor(harness.sentPackets, player)).containsExactlyInAnyOrder(200, 201);
+        assertThat(spawnsFor(harness.sentPackets, player))
+                .extracting(WrapperPlayServerSpawnEntity::getEntityId)
+                .containsExactly(203, 204, 205);
+        verify(externalDestroyEvent, never()).setLastUsedWrapper(any());
+    }
+
+    @Test
+    void monitorPacketSendHandlesNullEmptyTruncatedBuffersAndPre118DestroyFallback() {
+        final World world = mockWorld(UUID.randomUUID(), "world");
+        final Player player = mockPlayer(UUID.randomUUID(), world);
+        final AtomicInteger counter = new AtomicInteger(300);
+        final TestHarness harness = new TestHarness(w -> counter.getAndIncrement(), id -> false, false);
+        harness.onlinePlayers.add(player);
+
+        final Aetheryte aetheryte = createAetheryte(UUID.randomUUID(), "Hub", world, 10);
+        harness.service.showAetheryte(aetheryte);
+        harness.sentPackets.clear();
+
+        // Null and empty buffers are ignored safely
+        harness.service.handleOutgoingPacketSend(mockPacketSendEvent(
+                PacketType.Play.Server.SPAWN_ENTITY, player, null, ServerVersion.getLatest(), false, null));
+        harness.service.handleOutgoingPacketSend(mockPacketSendEvent(
+                PacketType.Play.Server.DESTROY_ENTITIES, player, null, ServerVersion.getLatest(), false, null));
+        harness.service.handleOutgoingPacketSend(mockPacketSendEvent(
+                PacketType.Play.Server.SPAWN_ENTITY, player, TestPacketBuffers.buffer(), ServerVersion.getLatest(), false, null));
+        harness.service.handleOutgoingPacketSend(mockPacketSendEvent(
+                PacketType.Play.Server.DESTROY_ENTITIES, player, TestPacketBuffers.buffer(), ServerVersion.getLatest(), false, null));
+        assertThat(harness.sentPackets).isEmpty();
+
+        // Truncated VarInt restores readerIndex without throwing
+        final TestPacketBuffers.HeapByteBuf truncatedVarInt = prefixedBuffer(2);
+        truncatedVarInt.writeByte(0x80);
+        harness.service.handleOutgoingPacketSend(mockPacketSendEvent(
+                PacketType.Play.Server.SPAWN_ENTITY, player, truncatedVarInt, ServerVersion.getLatest(), false, null));
+        assertThat(truncatedVarInt.readerIndex()).isEqualTo(2);
+        assertThat(harness.sentPackets).isEmpty();
+
+        // Truncated SPAWN_ENTITY UUID (matching hologram ID 302 but only 4 bytes left) restores readerIndex and does not recover
+        final TestPacketBuffers.HeapByteBuf truncatedUuid = prefixedBuffer(1);
+        ByteBufHelper.writeVarInt(truncatedUuid, 302);
+        truncatedUuid.writeInt(0x12345678);
+        harness.service.handleOutgoingPacketSend(mockPacketSendEvent(
+                PacketType.Play.Server.SPAWN_ENTITY, player, truncatedUuid, ServerVersion.getLatest(), false, null));
+        assertThat(truncatedUuid.readerIndex()).isEqualTo(1);
+        assertThat(harness.sentPackets).isEmpty();
+
+        // Truncated DESTROY_ENTITIES (count=5, only 1 unrelated ID present) restores readerIndex without throwing
+        final TestPacketBuffers.HeapByteBuf truncatedDestroy = prefixedBuffer(2);
+        ByteBufHelper.writeVarInt(truncatedDestroy, 5);
+        ByteBufHelper.writeVarInt(truncatedDestroy, 99_999);
+        harness.service.handleOutgoingPacketSend(mockPacketSendEvent(
+                PacketType.Play.Server.DESTROY_ENTITIES, player, truncatedDestroy, ServerVersion.getLatest(), false, null));
+        assertThat(truncatedDestroy.readerIndex()).isEqualTo(2);
+        assertThat(harness.sentPackets).isEmpty();
+
+        // Pre-1.18 DESTROY_ENTITIES (V_1_17 single VarInt without count prefix) falls back to WrapperPlayServerDestroyEntities
+        final TestPacketBuffers.HeapByteBuf v117DestroyBuf = TestPacketBuffers.buffer();
+        ByteBufHelper.writeVarInt(v117DestroyBuf, 302);
+        final PacketSendEvent v117Event = mockPacketSendEvent(
+                PacketType.Play.Server.DESTROY_ENTITIES,
+                player,
+                v117DestroyBuf,
+                ServerVersion.V_1_17,
+                false,
+                null
+        );
+        harness.service.handleOutgoingPacketSend(v117Event);
+        assertThat(destroyedIdsFor(harness.sentPackets, player)).containsExactlyInAnyOrder(300, 301);
+        assertThat(spawnsFor(harness.sentPackets, player))
+                .extracting(WrapperPlayServerSpawnEntity::getEntityId)
+                .containsExactly(303, 304, 305);
+        verify(v117Event).setLastUsedWrapper(any(WrapperPlayServerDestroyEntities.class));
     }
 }

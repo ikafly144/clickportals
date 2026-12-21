@@ -23,7 +23,32 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
+import com.github.retrooper.packetevents.PacketEvents;
+import com.github.retrooper.packetevents.PacketEventsAPI;
+import com.github.retrooper.packetevents.event.EventManager;
+import com.github.retrooper.packetevents.event.PacketListenerAbstract;
+import com.github.retrooper.packetevents.event.PacketListenerCommon;
+import com.github.retrooper.packetevents.event.PacketListenerPriority;
+import com.github.retrooper.packetevents.event.PacketSendEvent;
+import com.github.retrooper.packetevents.manager.player.PlayerManager;
+import com.github.retrooper.packetevents.manager.server.ServerManager;
+import com.github.retrooper.packetevents.manager.server.ServerVersion;
+import com.github.retrooper.packetevents.netty.NettyManager;
+import com.github.retrooper.packetevents.netty.buffer.ByteBufHelper;
+import com.github.retrooper.packetevents.protocol.ConnectionState;
+import com.github.retrooper.packetevents.protocol.entity.type.EntityTypes;
+import com.github.retrooper.packetevents.protocol.packettype.PacketType;
+import com.github.retrooper.packetevents.protocol.packettype.PacketTypeCommon;
+import com.github.retrooper.packetevents.protocol.player.ClientVersion;
+import com.github.retrooper.packetevents.protocol.player.User;
+import com.github.retrooper.packetevents.protocol.player.UserProfile;
+import com.github.retrooper.packetevents.util.LogManager;
+import com.github.retrooper.packetevents.util.Vector3d;
+import com.github.retrooper.packetevents.wrapper.PacketWrapper;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerDestroyEntities;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSpawnEntity;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -50,14 +75,18 @@ import net.sabafly.clickportals.service.ConfiguredWarpCostEvaluator;
 import net.sabafly.clickportals.variation.AetheryteVariation;
 import net.sabafly.clickportals.variation.VariationRegistry;
 import net.sabafly.clickportals.visual.NoopHologramService;
+import net.sabafly.clickportals.visual.PacketEventsHologramService;
+import net.sabafly.clickportals.visual.TestPacketBuffers;
 import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.PlayerInventory;
 import org.bukkit.persistence.PersistentDataContainer;
 import org.bukkit.plugin.Plugin;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.slf4j.LoggerFactory;
 
 /**
@@ -372,5 +401,190 @@ class Issue20PerformanceScaleTest {
         assertThat(result.getAllNs()).isLessThan(1_000_000L); // < 1 ms
         assertThat(result.radiusNs()).isLessThan(10_000_000L); // < 10 ms
         assertThat(result.evalMs()).isLessThan(50.0);
+    }
+
+    private static final class BenchmarkPacketSendEvent extends PacketSendEvent {
+        private int wrapperDecodeCount;
+
+        BenchmarkPacketSendEvent(
+                final PacketTypeCommon packetType,
+                final ServerVersion serverVersion,
+                final User user,
+                final Object player,
+                final Object byteBuf
+        ) {
+            super(0, packetType, serverVersion, new Object(), user, player, byteBuf);
+        }
+
+        @Override
+        public void setLastUsedWrapper(final @Nullable PacketWrapper<?> lastUsedWrapper) {
+            if (lastUsedWrapper != null) {
+                wrapperDecodeCount++;
+            }
+            super.setLastUsedWrapper(lastUsedWrapper);
+        }
+
+        void resetForReplay(final Object byteBuf) {
+            super.setLastUsedWrapper(null);
+            ByteBufHelper.readerIndex(byteBuf, 0);
+        }
+
+        int wrapperDecodeCount() {
+            return wrapperDecodeCount;
+        }
+    }
+
+    @Test
+    @Tag("performance")
+    void hologramMonitorReplays100kUnrelatedSpawnAndDestroyPacketsWithoutWrapperDecoding() {
+        final PacketEventsAPI<?> previousApi = PacketEvents.getAPI();
+        final NettyManager nettyManager = TestPacketBuffers.createNettyManager();
+        final ServerManager mockServerManager = mock(ServerManager.class, withSettings().stubOnly());
+        final EventManager mockEventManager = mock(EventManager.class);
+        final PlayerManager mockPlayerManager = mock(PlayerManager.class, withSettings().stubOnly());
+        final ServerVersion serverVersion = ServerVersion.getLatest();
+        when(mockServerManager.getVersion()).thenReturn(serverVersion);
+        when(mockPlayerManager.getChannel(any())).thenReturn(new Object());
+        final PacketEventsAPI<?> api = TestPacketBuffers.createApi(
+                mockServerManager,
+                mockEventManager,
+                mockPlayerManager,
+                nettyManager,
+                mock(LogManager.class, withSettings().stubOnly())
+        );
+        PacketEvents.setAPI(api);
+
+        final Object spawnBuf = nettyManager.getByteBufAllocationOperator().buffer();
+        final Object destroyBuf = nettyManager.getByteBufAllocationOperator().buffer();
+        try {
+            final PacketEventsHologramService service = new PacketEventsHologramService(
+                    48.0,
+                    VariationRegistry.defaults(),
+                    Messages.defaults(),
+                    id -> false
+            );
+            final ArgumentCaptor<PacketListenerCommon> listenerCaptor =
+                    ArgumentCaptor.forClass(PacketListenerCommon.class);
+            verify(mockEventManager, times(2)).registerListener(listenerCaptor.capture());
+            final PacketListenerAbstract monitorListener = (PacketListenerAbstract) listenerCaptor.getAllValues()
+                    .stream()
+                    .filter(l -> l.getPriority() == PacketListenerPriority.MONITOR)
+                    .findFirst()
+                    .orElseThrow();
+
+            final UUID worldId = UUID.randomUUID();
+            final World world = mock(World.class);
+            when(world.getUID()).thenReturn(worldId);
+            when(world.getName()).thenReturn("world");
+
+            final UUID playerId = UUID.randomUUID();
+            final Player player = mock(Player.class);
+            when(player.getUniqueId()).thenReturn(playerId);
+            when(player.getWorld()).thenReturn(world);
+            when(player.isOnline()).thenReturn(true);
+            when(player.locale()).thenReturn(Locale.ENGLISH);
+
+            final Aetheryte aetheryte = new Aetheryte(
+                    UUID.randomUUID(),
+                    "Hub",
+                    worldId,
+                    "world",
+                    0,
+                    64,
+                    0,
+                    playerId,
+                    1_000L,
+                    "default"
+            );
+            service.showAetheryteToPlayer(player, aetheryte);
+
+            // Encode realistic unrelated SPAWN_ENTITY and DESTROY_ENTITIES buffers
+            final WrapperPlayServerSpawnEntity sampleSpawn = new WrapperPlayServerSpawnEntity(
+                    777_777,
+                    Optional.of(UUID.randomUUID()),
+                    EntityTypes.ZOMBIE,
+                    new Vector3d(12.5, 64.0, -8.25),
+                    0.0f,
+                    90.0f,
+                    90.0f,
+                    0,
+                    Optional.of(new Vector3d(0.0, 0.0, 0.0))
+            );
+            sampleSpawn.setBuffer(spawnBuf);
+            sampleSpawn.setServerVersion(serverVersion);
+            sampleSpawn.write();
+
+            final WrapperPlayServerDestroyEntities sampleDestroy = new WrapperPlayServerDestroyEntities(
+                    777_777, 777_778, 777_779, 777_780
+            );
+            sampleDestroy.setBuffer(destroyBuf);
+            sampleDestroy.setServerVersion(serverVersion);
+            sampleDestroy.write();
+
+            final User user = new User(
+                    new Object(),
+                    ConnectionState.PLAY,
+                    ClientVersion.getLatest(),
+                    new UserProfile(playerId, "BenchPlayer")
+            );
+
+            final BenchmarkPacketSendEvent spawnEvent = new BenchmarkPacketSendEvent(
+                    PacketType.Play.Server.SPAWN_ENTITY,
+                    serverVersion,
+                    user,
+                    player,
+                    spawnBuf
+            );
+            final BenchmarkPacketSendEvent destroyEvent = new BenchmarkPacketSendEvent(
+                    PacketType.Play.Server.DESTROY_ENTITIES,
+                    serverVersion,
+                    user,
+                    player,
+                    destroyBuf
+            );
+
+            // Warmup JIT
+            for (int i = 0; i < 10_000; i++) {
+                spawnEvent.resetForReplay(spawnBuf);
+                monitorListener.onPacketSend(spawnEvent);
+                destroyEvent.resetForReplay(destroyBuf);
+                monitorListener.onPacketSend(destroyEvent);
+            }
+
+            final int iterations = 100_000;
+            final int spawnDecodesBefore = spawnEvent.wrapperDecodeCount();
+            final int destroyDecodesBefore = destroyEvent.wrapperDecodeCount();
+
+            final long startNs = System.nanoTime();
+            for (int i = 0; i < iterations; i++) {
+                spawnEvent.resetForReplay(spawnBuf);
+                monitorListener.onPacketSend(spawnEvent);
+                destroyEvent.resetForReplay(destroyBuf);
+                monitorListener.onPacketSend(destroyEvent);
+            }
+            final long elapsedNs = System.nanoTime() - startNs;
+            final double elapsedMs = elapsedNs / 1_000_000.0;
+
+            final int spawnDecodes = spawnEvent.wrapperDecodeCount() - spawnDecodesBefore;
+            final int destroyDecodes = destroyEvent.wrapperDecodeCount() - destroyDecodesBefore;
+            System.out.printf(
+                    Locale.US,
+                    "[HologramMonitor Benchmark N=%d spawn + %d destroy] elapsed=%.2f ms, spawnWrapperDecodes=%d, destroyWrapperDecodes=%d%n",
+                    iterations,
+                    iterations,
+                    elapsedMs,
+                    spawnDecodes,
+                    destroyDecodes
+            );
+
+            assertThat(spawnDecodes).isZero();
+            assertThat(destroyDecodes).isZero();
+            assertThat(ByteBufHelper.readerIndex(spawnBuf)).isZero();
+            assertThat(ByteBufHelper.readerIndex(destroyBuf)).isZero();
+        } finally {
+            ByteBufHelper.release(spawnBuf);
+            ByteBufHelper.release(destroyBuf);
+            PacketEvents.setAPI(previousApi);
+        }
     }
 }
