@@ -435,11 +435,17 @@ public final class PacketEventsCastImmobilizeService implements CastImmobilizeSe
     }
 
     void handlePacketSend(final PacketSendEvent event) {
+        if (sessionsByPlayerId.isEmpty()) {
+            return;
+        }
         final User user = event.getUser();
-        if (user == null || user.getUUID() == null) {
+        if (user == null) {
             return;
         }
         final UUID userId = user.getUUID();
+        if (userId == null || sessionsByPlayerId.get(userId) == null) {
+            return;
+        }
         if (!(event.getPacketType() instanceof PacketType.Play.Server serverType)) {
             return;
         }
